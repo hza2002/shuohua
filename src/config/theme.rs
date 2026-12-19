@@ -38,20 +38,66 @@ pub struct ThemeLoadWarning {
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TuiTheme {
-    pub foreground: u32,
-    pub muted: u32,
-    pub accent: u32,
-    pub success: u32,
-    pub warning: u32,
-    pub error: u32,
-    pub info: u32,
-    pub highlight: u32,
-    pub border: u32,
-    pub border_focus: u32,
-    pub segment: u32,
+// 同一份字段清单决定 TOML 覆盖项、运行时颜色、默认值和解析错误路径。
+macro_rules! color_group {
+    ($theme:ident, $partial:ident, $path:literal, { $($field:ident: $default:expr),+ $(,)? }) => {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct $theme {
+            $(pub $field: u32,)+
+        }
+
+        #[derive(Debug, Clone, Deserialize, Default)]
+        pub struct $partial {
+            $(pub $field: Option<ColorValue>,)+
+        }
+
+        impl Default for $theme {
+            fn default() -> Self {
+                Self { $($field: $default,)+ }
+            }
+        }
+
+        impl $theme {
+            fn apply(&mut self, source: &$partial, palette: &BTreeMap<String, u32>) -> Result<()> {
+                $(set_color(&mut self.$field, &source.$field, palette,
+                    concat!($path, ".", stringify!($field)))?;)+
+                Ok(())
+            }
+        }
+    };
 }
+
+color_group!(TuiTheme, PartialTuiTheme, "tui", {
+    foreground: palette::FG0,
+    muted: palette::GRAY,
+    accent: palette::BRIGHT_AQUA,
+    success: palette::BRIGHT_AQUA,
+    warning: palette::BRIGHT_YELLOW,
+    error: palette::BRIGHT_RED,
+    info: palette::BRIGHT_BLUE,
+    highlight: palette::BRIGHT_AQUA,
+    border: palette::GRAY,
+    border_focus: palette::BRIGHT_AQUA,
+    segment: palette::FG1,
+});
+
+color_group!(OverlayTextTheme, PartialOverlayText, "overlay.text", {
+    primary: palette::FG0,
+    secondary: palette::FG1,
+    tertiary: palette::FG3,
+    segment: palette::FG1,
+    notice: palette::BRIGHT_YELLOW,
+    error: palette::BRIGHT_RED,
+});
+
+color_group!(OverlayStateTheme, PartialOverlayState, "overlay.state", {
+    idle: palette::BRIGHT_AQUA,
+    connecting: palette::BRIGHT_ORANGE,
+    recording: palette::BRIGHT_RED,
+    thinking: palette::BRIGHT_BLUE,
+    stopping: palette::BRIGHT_YELLOW,
+    error: palette::RED,
+});
 
 /// Overlay runtime configuration after merging main config and theme files.
 /// This is consumed directly by overlay renderers; it is not a TOML schema.
@@ -81,26 +127,6 @@ pub struct MacosOverlayCfg {
     pub background_blur_radius: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OverlayTextTheme {
-    pub primary: u32,
-    pub secondary: u32,
-    pub tertiary: u32,
-    pub segment: u32,
-    pub notice: u32,
-    pub error: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OverlayStateTheme {
-    pub idle: u32,
-    pub connecting: u32,
-    pub recording: u32,
-    pub thinking: u32,
-    pub stopping: u32,
-    pub error: u32,
-}
-
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct ThemeFile {
     #[serde(default)]
@@ -112,21 +138,6 @@ pub struct ThemeFile {
     pub tui: PartialTuiTheme,
     #[serde(default)]
     pub overlay: PartialOverlayTheme,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct PartialTuiTheme {
-    pub foreground: Option<ColorValue>,
-    pub muted: Option<ColorValue>,
-    pub accent: Option<ColorValue>,
-    pub success: Option<ColorValue>,
-    pub warning: Option<ColorValue>,
-    pub error: Option<ColorValue>,
-    pub info: Option<ColorValue>,
-    pub highlight: Option<ColorValue>,
-    pub border: Option<ColorValue>,
-    pub border_focus: Option<ColorValue>,
-    pub segment: Option<ColorValue>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -154,26 +165,6 @@ pub struct PartialOverlaySurface {
     pub background: Option<ColorValue>,
     pub background_alpha: Option<f64>,
     pub corner_radius: Option<f64>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct PartialOverlayText {
-    pub primary: Option<ColorValue>,
-    pub secondary: Option<ColorValue>,
-    pub tertiary: Option<ColorValue>,
-    pub segment: Option<ColorValue>,
-    pub notice: Option<ColorValue>,
-    pub error: Option<ColorValue>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct PartialOverlayState {
-    pub idle: Option<ColorValue>,
-    pub connecting: Option<ColorValue>,
-    pub recording: Option<ColorValue>,
-    pub thinking: Option<ColorValue>,
-    pub stopping: Option<ColorValue>,
-    pub error: Option<ColorValue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,50 +220,6 @@ impl<'de> Deserialize<'de> for ColorValue {
         }
 
         deserializer.deserialize_any(ColorValueVisitor)
-    }
-}
-
-impl Default for TuiTheme {
-    fn default() -> Self {
-        Self {
-            foreground: palette::FG0,
-            muted: palette::GRAY,
-            accent: palette::BRIGHT_AQUA,
-            success: palette::BRIGHT_AQUA,
-            warning: palette::BRIGHT_YELLOW,
-            error: palette::BRIGHT_RED,
-            info: palette::BRIGHT_BLUE,
-            highlight: palette::BRIGHT_AQUA,
-            border: palette::GRAY,
-            border_focus: palette::BRIGHT_AQUA,
-            segment: palette::FG1,
-        }
-    }
-}
-
-impl Default for OverlayTextTheme {
-    fn default() -> Self {
-        Self {
-            primary: palette::FG0,
-            secondary: palette::FG1,
-            tertiary: palette::FG3,
-            segment: palette::FG1,
-            notice: palette::BRIGHT_YELLOW,
-            error: palette::BRIGHT_RED,
-        }
-    }
-}
-
-impl Default for OverlayStateTheme {
-    fn default() -> Self {
-        Self {
-            idle: palette::BRIGHT_AQUA,
-            connecting: palette::BRIGHT_ORANGE,
-            recording: palette::BRIGHT_RED,
-            thinking: palette::BRIGHT_BLUE,
-            stopping: palette::BRIGHT_YELLOW,
-            error: palette::RED,
-        }
     }
 }
 
@@ -362,23 +309,17 @@ pub fn load_effective_from_root(
     config: &crate::config::Config,
     root: &Path,
 ) -> Result<EffectiveTheme> {
-    let base = normalized_theme_name(&config.ui.theme);
-    let tui_name = normalized_theme_name(non_empty_or(&config.ui.theme_tui, base));
-    let overlay_name = normalized_theme_name(non_empty_or(&config.ui.theme_overlay, base));
-
-    let tui_file = load_theme_file(root, tui_name)?;
-    let overlay_file = if overlay_name == tui_name {
-        tui_file.clone()
-    } else {
-        load_theme_file(root, overlay_name)?
-    };
-
     let mut effective = default_for_config(config);
-    effective.theme = base.to_string();
-    effective.theme_tui = tui_name.to_string();
-    effective.theme_overlay = overlay_name.to_string();
+    let tui_file = load_theme_file(root, &effective.theme_tui)?;
+    let overlay_file;
+    let overlay = if effective.theme_overlay == effective.theme_tui {
+        &tui_file
+    } else {
+        overlay_file = load_theme_file(root, &effective.theme_overlay)?;
+        &overlay_file
+    };
     apply_tui_theme(&mut effective.tui, &tui_file)?;
-    apply_overlay_theme(&mut effective.overlay, &overlay_file)?;
+    apply_overlay_theme(&mut effective.overlay, overlay)?;
     Ok(effective)
 }
 
@@ -452,49 +393,7 @@ pub fn validate_theme_file(file: &ThemeFile) -> Result<()> {
 }
 
 fn apply_tui_theme(target: &mut TuiTheme, file: &ThemeFile) -> Result<()> {
-    let palette = palette_for(file)?;
-    set_color(
-        &mut target.foreground,
-        &file.tui.foreground,
-        &palette,
-        "tui.foreground",
-    )?;
-    set_color(&mut target.muted, &file.tui.muted, &palette, "tui.muted")?;
-    set_color(&mut target.accent, &file.tui.accent, &palette, "tui.accent")?;
-    set_color(
-        &mut target.success,
-        &file.tui.success,
-        &palette,
-        "tui.success",
-    )?;
-    set_color(
-        &mut target.warning,
-        &file.tui.warning,
-        &palette,
-        "tui.warning",
-    )?;
-    set_color(&mut target.error, &file.tui.error, &palette, "tui.error")?;
-    set_color(&mut target.info, &file.tui.info, &palette, "tui.info")?;
-    set_color(
-        &mut target.highlight,
-        &file.tui.highlight,
-        &palette,
-        "tui.highlight",
-    )?;
-    set_color(&mut target.border, &file.tui.border, &palette, "tui.border")?;
-    set_color(
-        &mut target.border_focus,
-        &file.tui.border_focus,
-        &palette,
-        "tui.border_focus",
-    )?;
-    set_color(
-        &mut target.segment,
-        &file.tui.segment,
-        &palette,
-        "tui.segment",
-    )?;
-    Ok(())
+    target.apply(&file.tui, &palette_for(file)?)
 }
 
 fn apply_overlay_theme(target: &mut EffectiveOverlayCfg, file: &ThemeFile) -> Result<()> {
@@ -523,79 +422,8 @@ fn apply_overlay_theme(target: &mut EffectiveOverlayCfg, file: &ThemeFile) -> Re
     if let Some(value) = file.overlay.surface.corner_radius {
         target.core.corner_radius = value;
     }
-    set_color(
-        &mut target.core.text.primary,
-        &file.overlay.text.primary,
-        &palette,
-        "overlay.text.primary",
-    )?;
-    set_color(
-        &mut target.core.text.secondary,
-        &file.overlay.text.secondary,
-        &palette,
-        "overlay.text.secondary",
-    )?;
-    set_color(
-        &mut target.core.text.tertiary,
-        &file.overlay.text.tertiary,
-        &palette,
-        "overlay.text.tertiary",
-    )?;
-    set_color(
-        &mut target.core.text.segment,
-        &file.overlay.text.segment,
-        &palette,
-        "overlay.text.segment",
-    )?;
-    set_color(
-        &mut target.core.text.notice,
-        &file.overlay.text.notice,
-        &palette,
-        "overlay.text.notice",
-    )?;
-    set_color(
-        &mut target.core.text.error,
-        &file.overlay.text.error,
-        &palette,
-        "overlay.text.error",
-    )?;
-    set_color(
-        &mut target.core.state.idle,
-        &file.overlay.state.idle,
-        &palette,
-        "overlay.state.idle",
-    )?;
-    set_color(
-        &mut target.core.state.connecting,
-        &file.overlay.state.connecting,
-        &palette,
-        "overlay.state.connecting",
-    )?;
-    set_color(
-        &mut target.core.state.recording,
-        &file.overlay.state.recording,
-        &palette,
-        "overlay.state.recording",
-    )?;
-    set_color(
-        &mut target.core.state.thinking,
-        &file.overlay.state.thinking,
-        &palette,
-        "overlay.state.thinking",
-    )?;
-    set_color(
-        &mut target.core.state.stopping,
-        &file.overlay.state.stopping,
-        &palette,
-        "overlay.state.stopping",
-    )?;
-    set_color(
-        &mut target.core.state.error,
-        &file.overlay.state.error,
-        &palette,
-        "overlay.state.error",
-    )?;
-    Ok(())
+    target.core.text.apply(&file.overlay.text, &palette)?;
+    target.core.state.apply(&file.overlay.state, &palette)
 }
 
 fn palette_for(file: &ThemeFile) -> Result<BTreeMap<String, u32>> {

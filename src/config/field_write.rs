@@ -1,9 +1,9 @@
 use std::path::Path;
 
 use anyhow::Context;
-use toml_edit::{value, Array, DocumentMut, Item, Table, Value};
+use toml_edit::{value, Array, DocumentMut, Item, Table, TableLike, Value};
 
-use crate::config::spec::{validate_value, ConfigSpec, Diagnostic, Severity};
+use crate::config::spec::{validate_value, value_at_path, ConfigSpec, Diagnostic, Severity};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypedInput {
@@ -43,7 +43,7 @@ pub fn apply_field(
     spec: &ConfigSpec,
 ) -> Result<(), WriteError> {
     let item = typed_to_item(&input);
-    set_dotted(doc, field_path, item);
+    set_dotted(doc, field_path, item).map_err(WriteError::Io)?;
 
     let rendered = doc.to_string();
     let parsed: toml::Value = toml::from_str(&rendered)
@@ -70,9 +70,8 @@ pub fn blocking_errors(spec: &ConfigSpec, parsed: &toml::Value) -> Vec<Diagnosti
         .into_iter()
         .filter(|d| d.severity == Severity::Error)
         .filter(|d| {
-            !spec
-                .field_for_path(&d.path)
-                .is_some_and(|field| field.is_secret())
+            let secret = spec.field_for_path(&d.path).is_some_and(|f| f.is_secret());
+            !secret || value_at_path(parsed, &d.path).is_some_and(|v| v.as_str() != Some(""))
         })
         .collect()
 }
@@ -103,36 +102,55 @@ pub(crate) fn typed_to_item(input: &TypedInput) -> Item {
     }
 }
 
-/// 沿点路径下钻，缺失中间表用普通 Table 创建，最后写入叶子。
-fn set_dotted(doc: &mut DocumentMut, field_path: &str, leaf: Item) {
-    if field_path.is_empty() {
-        return;
+/// TableLike 在内联表里创建内联子表。已有的非表值不能被静默覆盖。
+pub(super) fn ensure_table<'a>(
+    parent: &'a mut dyn TableLike,
+    key: &str,
+) -> anyhow::Result<&'a mut dyn TableLike> {
+    if !parent.contains_key(key) {
+        parent.insert(key, Item::Table(Table::new()));
     }
-    let parts: Vec<&str> = field_path.split('.').collect();
-    let (last, parents) = parts
-        .split_last()
-        .expect("split yields at least one element");
-    let mut table = doc.as_table_mut();
-    for part in parents {
-        if !table.contains_key(part) || !table[part].is_table() {
-            table[part] = Item::Table(Table::new());
+    parent
+        .get_mut(key)
+        .and_then(Item::as_table_like_mut)
+        .with_context(|| format!("{key} is not a table"))
+}
+
+pub(super) fn set_value(table: &mut dyn TableLike, key: &str, mut item: Item) {
+    if let Some(old) = table.get_mut(key) {
+        if let (Some(before), Some(after)) = (old.as_value(), item.as_value_mut()) {
+            *after.decor_mut() = before.decor().clone();
         }
-        table = table[part].as_table_mut().expect("created table");
+        *old = item;
+    } else {
+        table.insert(key, item);
     }
-    table[last] = leaf;
+}
+
+fn set_dotted(doc: &mut DocumentMut, field_path: &str, leaf: Item) -> anyhow::Result<()> {
+    let mut keys = field_path.split('.');
+    let last = keys
+        .next_back()
+        .filter(|s| !s.is_empty())
+        .context("empty field path")?;
+    let mut table: &mut dyn TableLike = doc.as_table_mut();
+    for part in keys {
+        table = ensure_table(table, part)?;
+    }
+    set_value(table, last, leaf);
+    Ok(())
 }
 
 pub fn unset_field(path: &Path, field_path: &str, spec: &ConfigSpec) -> Result<(), WriteError> {
     let mut doc = read_document(path).map_err(WriteError::Io)?;
-    remove_dotted(&mut doc, field_path);
+    if remove_dotted(&mut doc, field_path).is_none() {
+        return Ok(());
+    }
 
     let rendered = doc.to_string();
     let parsed: toml::Value = toml::from_str(&rendered)
         .map_err(|e| WriteError::Io(anyhow::anyhow!("re-parse after unset: {e}")))?;
-    let errors: Vec<Diagnostic> = validate_value(spec, &parsed)
-        .into_iter()
-        .filter(|d| d.severity == Severity::Error)
-        .collect();
+    let errors = blocking_errors(spec, &parsed);
     if !errors.is_empty() {
         return Err(WriteError::Validation(errors));
     }
@@ -140,22 +158,14 @@ pub fn unset_field(path: &Path, field_path: &str, spec: &ConfigSpec) -> Result<(
     atomic_write(path, &rendered).map_err(WriteError::Io)
 }
 
-fn remove_dotted(doc: &mut DocumentMut, field_path: &str) {
-    if field_path.is_empty() {
-        return;
+fn remove_dotted(doc: &mut DocumentMut, field_path: &str) -> Option<Item> {
+    let mut keys = field_path.split('.');
+    let last = keys.next_back().filter(|s| !s.is_empty())?;
+    let mut table: &mut dyn TableLike = doc.as_table_mut();
+    for part in keys {
+        table = table.get_mut(part)?.as_table_like_mut()?;
     }
-    let parts: Vec<&str> = field_path.split('.').collect();
-    let (last, parents) = parts
-        .split_last()
-        .expect("split yields at least one element");
-    let mut table = doc.as_table_mut();
-    for part in parents {
-        match table.get_mut(part).and_then(Item::as_table_mut) {
-            Some(child) => table = child,
-            None => return,
-        }
-    }
-    table.remove(last);
+    table.remove(last)
 }
 
 pub(crate) fn atomic_write(path: &Path, body: &str) -> anyhow::Result<()> {
@@ -187,6 +197,82 @@ mod tests {
         let path = dir.join("config.toml");
         std::fs::write(&path, body).unwrap();
         path
+    }
+
+    #[test]
+    fn a_secret_with_the_wrong_type_blocks_saving_other_fields() {
+        let original = "type='doubao'\napp_key=123\naccess_key=''\n";
+        let path = temp_file(original);
+        let spec = crate::config::schema::asr_doubao_spec();
+        let result = set_field(&path, "enable_itn", TypedInput::Bool(false), &spec);
+        let Err(WriteError::Validation(errors)) = result else {
+            panic!("wrong secret type must block writes");
+        };
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].path, "app_key");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn incomplete_secrets_allow_both_setting_and_resetting_other_fields() {
+        let path = temp_file("type='doubao'\naccess_key=''\n");
+        let spec = crate::config::schema::asr_doubao_spec();
+        set_field(&path, "enable_itn", TypedInput::Bool(false), &spec).unwrap();
+        unset_field(&path, "enable_itn", &spec).unwrap();
+        let parsed = read_document(&path).unwrap();
+        assert!(!parsed.contains_key("enable_itn"));
+        assert_eq!(parsed["access_key"].as_str(), Some(""));
+        assert!(!parsed.contains_key("app_key"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn resetting_an_absent_field_does_not_create_a_file() {
+        let path = std::env::temp_dir().join(format!("shuohua-field-{}", ulid::Ulid::generate()));
+        unset_field(&path, "voice.vad.threshold", &spec_for(SchemaId::Main)).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn editing_and_resetting_inline_voice_preserves_siblings() {
+        let path = temp_file(
+            "voice = { auto_paste = false, stop_delay_ms = 1234 } # keep\n[hotkey]\ntrigger = 'f16'\n",
+        );
+        let spec = spec_for(SchemaId::Main);
+        set_field(
+            &path,
+            "voice.stop_delay_ms",
+            TypedInput::Integer(1250),
+            &spec,
+        )
+        .unwrap();
+        set_field(&path, "voice.vad.threshold", TypedInput::Float(0.4), &spec).unwrap();
+        let edited = std::fs::read_to_string(&path).unwrap();
+        let parsed: toml::Value = toml::from_str(&edited).unwrap();
+        assert_eq!(parsed["voice"]["auto_paste"].as_bool(), Some(false));
+        assert_eq!(parsed["voice"]["stop_delay_ms"].as_integer(), Some(1250));
+        assert_eq!(parsed["voice"]["vad"]["threshold"].as_float(), Some(0.4));
+        assert!(edited.contains("# keep"));
+
+        unset_field(&path, "voice.stop_delay_ms", &spec).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        let parsed: toml::Value = toml::from_str(&after).unwrap();
+        assert!(parsed["voice"].get("stop_delay_ms").is_none());
+        assert_eq!(parsed["voice"]["auto_paste"].as_bool(), Some(false));
+        assert_eq!(parsed["voice"]["vad"]["threshold"].as_float(), Some(0.4));
+        crate::config::main::parse(&after).unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn editing_a_child_of_a_scalar_rejects_the_write() {
+        let before = "voice = 'invalid'\n[hotkey]\ntrigger = 'f16'\n";
+        let path = temp_file(before);
+        let spec = spec_for(SchemaId::Main);
+        assert!(set_field(&path, "voice.auto_paste", TypedInput::Bool(true), &spec).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

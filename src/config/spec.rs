@@ -46,7 +46,6 @@ pub struct FieldSpec {
     allowed_values: Vec<String>,
     numeric_min: Option<f64>,
     numeric_max: Option<f64>,
-    free_table: bool,
     description_key: Option<&'static str>,
 }
 
@@ -97,7 +96,6 @@ impl FieldSpec {
             allowed_values: Vec::new(),
             numeric_min: None,
             numeric_max: None,
-            free_table: false,
             description_key: None,
         }
     }
@@ -150,7 +148,6 @@ impl FieldSpec {
     }
 
     pub fn free_table(mut self) -> Self {
-        self.free_table = true;
         self.kind = ValueKind::FreeTable;
         self
     }
@@ -234,6 +231,11 @@ impl ConfigSpec {
         self
     }
 
+    pub fn with_fields(mut self, fields: impl IntoIterator<Item = FieldSpec>) -> Self {
+        self.fields.extend(fields);
+        self
+    }
+
     pub fn field_for_path(&self, path: &str) -> Option<&FieldSpec> {
         self.fields.iter().find(|field| field.name == path)
     }
@@ -271,7 +273,7 @@ pub fn validate_value(spec: &ConfigSpec, value: &toml::Value) -> Vec<Diagnostic>
     diagnostics
 }
 
-fn value_at_path<'a>(value: &'a toml::Value, path: &str) -> Option<&'a toml::Value> {
+pub(super) fn value_at_path<'a>(value: &'a toml::Value, path: &str) -> Option<&'a toml::Value> {
     let mut current = value;
     for part in path.split('.') {
         current = current.as_table()?.get(part)?;
@@ -325,7 +327,7 @@ fn is_under_free_table(spec: &ConfigSpec, path: &str) -> bool {
     while let Some(parent) = current {
         if spec
             .field_for_path(parent)
-            .is_some_and(|field| field.free_table)
+            .is_some_and(|field| field.kind == ValueKind::FreeTable)
         {
             return true;
         }
@@ -378,12 +380,6 @@ pub(crate) fn validate_field(
             };
             validate_numeric_range(field, actual, diagnostics);
         }
-        ValueKind::Bool => {
-            if !value.is_bool() {
-                push_type_error(field, "bool", diagnostics);
-                return;
-            }
-        }
         ValueKind::Enum => {
             let Some(actual) = value.as_str() else {
                 push_type_error(field, "string", diagnostics);
@@ -400,10 +396,14 @@ pub(crate) fn validate_field(
                 });
             }
         }
+        ValueKind::Bool => {
+            if !value.is_bool() {
+                push_type_error(field, "bool", diagnostics);
+            }
+        }
         ValueKind::Array => {
             if !value.is_array() {
                 push_type_error(field, "array", diagnostics);
-                return;
             }
         }
         ValueKind::Color => {
@@ -416,28 +416,14 @@ pub(crate) fn validate_field(
                     "palette name string or 0xRRGGBB integer",
                     diagnostics,
                 );
-                return;
             }
         }
-        ValueKind::Table => {
+        ValueKind::Table | ValueKind::FreeTable => {
             if !value.is_table() {
                 push_type_error(field, "table", diagnostics);
-                return;
-            }
-        }
-        ValueKind::FreeTable => {
-            if !value.is_table() {
-                push_type_error(field, "table", diagnostics);
-                return;
             }
         }
     }
-
-    if field.free_table {
-        return;
-    }
-
-    let _ = diagnostics;
 }
 
 fn push_type_error(field: &FieldSpec, expected: &str, diagnostics: &mut Vec<Diagnostic>) {

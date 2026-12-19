@@ -1,6 +1,6 @@
 use super::{AppContext, PipelineText, PostError, PostFailureReason, PostProcessor};
 use async_trait::async_trait;
-use reqwest::StatusCode;
+use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::fmt;
@@ -43,17 +43,81 @@ impl LlmCleanup {
             app_name: Some("shuo doctor".to_string()),
         };
         let prompt = render_prompt(&self.cfg.prompt, &ctx, "doctor runtime check");
-        match self.cfg.format {
-            ProviderFormat::OpenAi => self.call_openai(&prompt).await.map(|_| ()),
-            ProviderFormat::Anthropic => self.call_anthropic(&prompt).await.map(|_| ()),
-        }
+        self.complete(&prompt).await.map(|_| ())
     }
 
     pub async fn list_models(&self) -> Result<Vec<String>, PostError> {
+        let path = match self.cfg.format {
+            ProviderFormat::OpenAi => "models",
+            ProviderFormat::Anthropic => "v1/models",
+        };
+        let request = self.request(Method::GET, path);
+        let body = self.send_json(request, "model list ").await?;
+        parse_model_list_response(&body)
+    }
+
+    async fn complete(&self, prompt: &str) -> Result<String, PostError> {
+        let (path, body) = match self.cfg.format {
+            ProviderFormat::OpenAi => ("chat/completions", build_openai_request(&self.cfg, prompt)),
+            ProviderFormat::Anthropic => {
+                ("v1/messages", build_anthropic_request(&self.cfg, prompt))
+            }
+        };
+        let request = self.request(Method::POST, path).json(&body);
+        let response = self.send_json(request, "").await?;
         match self.cfg.format {
-            ProviderFormat::OpenAi => self.list_openai_models().await,
-            ProviderFormat::Anthropic => self.list_anthropic_models().await,
+            ProviderFormat::OpenAi => parse_openai_response(&response),
+            ProviderFormat::Anthropic => parse_anthropic_response(&response),
         }
+    }
+
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        let request = self
+            .client
+            .request(method, join_url(&self.cfg.base_url, path));
+        match self.cfg.format {
+            ProviderFormat::OpenAi => request.bearer_auth(&self.cfg.api_key),
+            ProviderFormat::Anthropic => request
+                .header("x-api-key", &self.cfg.api_key)
+                .header("anthropic-version", "2023-06-01"),
+        }
+    }
+
+    async fn send_json(
+        &self,
+        request: RequestBuilder,
+        error_prefix: &str,
+    ) -> Result<Value, PostError> {
+        let response = request.send().await.map_err(|e| {
+            PostError::failed_with_reason(
+                PostFailureReason::Network,
+                format!(
+                    "{} ({}) {error_prefix}request failed: {e}",
+                    self.cfg.name, self.cfg.provider_name
+                ),
+            )
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            let protocol = match self.cfg.format {
+                ProviderFormat::OpenAi => "openai",
+                ProviderFormat::Anthropic => "anthropic",
+            };
+            let body = response.text().await.unwrap_or_default();
+            return Err(http_error(
+                &self.cfg.name,
+                &self.cfg.provider_name,
+                protocol,
+                status,
+                &body,
+            ));
+        }
+        response.json().await.map_err(|e| {
+            PostError::failed_with_reason(
+                PostFailureReason::InvalidResponse,
+                format!("{} {error_prefix}invalid json: {e}", self.cfg.name),
+            )
+        })
     }
 }
 
@@ -69,160 +133,8 @@ impl PostProcessor for LlmCleanup {
         ctx: &AppContext,
     ) -> Result<PipelineText, PostError> {
         let prompt = render_prompt(&self.cfg.prompt, ctx, &input.text);
-        let text = match self.cfg.format {
-            ProviderFormat::OpenAi => self.call_openai(&prompt).await?,
-            ProviderFormat::Anthropic => self.call_anthropic(&prompt).await?,
-        };
+        let text = self.complete(&prompt).await?;
         Ok(PipelineText { text, ..input })
-    }
-}
-
-impl LlmCleanup {
-    async fn list_openai_models(&self) -> Result<Vec<String>, PostError> {
-        let url = join_url(&self.cfg.base_url, "models");
-        let response = self
-            .client
-            .get(url)
-            .bearer_auth(&self.cfg.api_key)
-            .send()
-            .await
-            .map_err(|e| {
-                PostError::failed_with_reason(
-                    PostFailureReason::Network,
-                    format!(
-                        "{} ({}) model list request failed: {e}",
-                        self.cfg.name, self.cfg.provider_name
-                    ),
-                )
-            })?;
-        self.parse_model_list_http_response(response, "openai")
-            .await
-    }
-
-    async fn list_anthropic_models(&self) -> Result<Vec<String>, PostError> {
-        let url = join_url(&self.cfg.base_url, "v1/models");
-        let response = self
-            .client
-            .get(url)
-            .header("x-api-key", &self.cfg.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .send()
-            .await
-            .map_err(|e| {
-                PostError::failed_with_reason(
-                    PostFailureReason::Network,
-                    format!(
-                        "{} ({}) model list request failed: {e}",
-                        self.cfg.name, self.cfg.provider_name
-                    ),
-                )
-            })?;
-        self.parse_model_list_http_response(response, "anthropic")
-            .await
-    }
-
-    async fn parse_model_list_http_response(
-        &self,
-        response: reqwest::Response,
-        protocol: &str,
-    ) -> Result<Vec<String>, PostError> {
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(http_error(
-                &self.cfg.name,
-                &self.cfg.provider_name,
-                protocol,
-                status,
-                &body,
-            ));
-        }
-        let body: Value = response.json().await.map_err(|e| {
-            PostError::failed_with_reason(
-                PostFailureReason::InvalidResponse,
-                format!("{} model list invalid json: {e}", self.cfg.name),
-            )
-        })?;
-        parse_model_list_response(&body)
-    }
-
-    async fn call_openai(&self, prompt: &str) -> Result<String, PostError> {
-        let url = join_url(&self.cfg.base_url, "chat/completions");
-        let body = build_openai_request(&self.cfg, prompt);
-        let response = self
-            .client
-            .post(url)
-            .bearer_auth(&self.cfg.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                PostError::failed_with_reason(
-                    PostFailureReason::Network,
-                    format!(
-                        "{} ({}) request failed: {e}",
-                        self.cfg.name, self.cfg.provider_name
-                    ),
-                )
-            })?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(http_error(
-                &self.cfg.name,
-                &self.cfg.provider_name,
-                "openai",
-                status,
-                &body,
-            ));
-        }
-        let body: Value = response.json().await.map_err(|e| {
-            PostError::failed_with_reason(
-                PostFailureReason::InvalidResponse,
-                format!("{} invalid json: {e}", self.cfg.name),
-            )
-        })?;
-        parse_openai_response(&body)
-    }
-
-    async fn call_anthropic(&self, prompt: &str) -> Result<String, PostError> {
-        let url = join_url(&self.cfg.base_url, "v1/messages");
-        let body = build_anthropic_request(&self.cfg, prompt);
-        let response = self
-            .client
-            .post(url)
-            .header("x-api-key", &self.cfg.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                PostError::failed_with_reason(
-                    PostFailureReason::Network,
-                    format!(
-                        "{} ({}) request failed: {e}",
-                        self.cfg.name, self.cfg.provider_name
-                    ),
-                )
-            })?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(http_error(
-                &self.cfg.name,
-                &self.cfg.provider_name,
-                "anthropic",
-                status,
-                &body,
-            ));
-        }
-        let body: Value = response.json().await.map_err(|e| {
-            PostError::failed_with_reason(
-                PostFailureReason::InvalidResponse,
-                format!("{} invalid json: {e}", self.cfg.name),
-            )
-        })?;
-        parse_anthropic_response(&body)
     }
 }
 
@@ -847,5 +759,44 @@ mod tests {
         assert!(!message.contains("PROMPT"));
         assert!(!message.contains(&"x".repeat(128)));
         assert!(!message.contains('\n'));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_anthropic_preserves_provider_options(
+            budget in 1024u32..16384,
+            user_id in "[a-zA-Z0-9_]{1,24}",
+        ) {
+            let options = json!({"thinking": {"type": "enabled", "budget_tokens": budget}, "metadata": {"user_id": user_id}});
+            let cfg = LlmCleanupConfig {
+                name: "clean".into(),
+                format: ProviderFormat::Anthropic,
+                provider_name: "anthropic".into(),
+                base_url: "https://example.invalid".into(),
+                api_key: "secret".into(),
+                model: "model".into(),
+                extra_body: options.as_object().unwrap().clone(),
+                system_prompt: None,
+                prompt: "{{text}}".into(),
+            };
+            let body = build_anthropic_request(&cfg, "hello");
+            for (key, value) in &cfg.extra_body {
+                assert_eq!(&body[key], value);
+            }
+            assert!(body.get("api_key").is_none());
+        }
+
+        #[test]
+        fn prop_provider_errors_cannot_forge_log_lines(
+            status in 400u16..600,
+            detail in "[a-zA-Z一二三]{1,32}",
+            control in "[\\r\\n\\t]{1,8}",
+        ) {
+            let body = format!("{{\n  \"error\": {{\"message\": {}}}\n}}", json!(format!("bad{control}{detail}")));
+            let message = http_error_message("clean", "openai", "openai", status, &body);
+            assert!(!message.chars().any(char::is_control));
+            assert!(message.contains(&detail));
+            assert!(message.contains(&status.to_string()));
+        }
     }
 }

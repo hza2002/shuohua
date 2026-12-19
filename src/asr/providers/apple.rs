@@ -37,10 +37,6 @@ impl AppleProvider {
         Self::from_config(AppleConfig::from_path_with_overrides(path, overrides)?)
     }
 
-    pub fn finalize_timeout_ms(&self) -> u64 {
-        self.config.finalize_timeout_ms
-    }
-
     pub fn options(&self) -> crate::asr::providers::ProviderOptions {
         crate::asr::providers::ProviderOptions {
             local_vad: self.config.local_vad,
@@ -55,28 +51,6 @@ impl AppleProvider {
             .then_some(crate::asr::providers::RuntimeCheckNotice {
                 line: "asr.apple.runtime: checking Apple SpeechAnalyzer runtime; macOS may install speech assets if missing",
             })
-    }
-
-    pub async fn check_runtime(&self, ctx: SessionCtx) -> Result<(), AsrError> {
-        let (mut session, mut events) = self.open(ctx).await?;
-        session.send_pcm(&[], true).await?;
-        let done = tokio::time::timeout(Duration::from_millis(self.finalize_timeout_ms()), async {
-            while let Some(event) = events.recv().await {
-                match event {
-                    AsrEvent::Done => return Ok(()),
-                    AsrEvent::Error { err } => return Err(err),
-                    AsrEvent::Partial { .. }
-                    | AsrEvent::Segment { .. }
-                    | AsrEvent::Final { .. } => {}
-                }
-            }
-            Err(AsrError::Protocol("apple helper closed before done".into()))
-        })
-        .await
-        .map_err(|_| AsrError::Timeout);
-        let close_result = session.close().await;
-        done??;
-        close_result
     }
 }
 

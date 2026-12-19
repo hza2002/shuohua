@@ -607,6 +607,7 @@ impl From<DaemonState> for WireState {
 impl From<StateEvent> for Event {
     fn from(value: StateEvent) -> Self {
         match value {
+            StateEvent::Snapshot(snapshot) => snapshot_event(*snapshot),
             StateEvent::StateChanged {
                 state,
                 recording_id,
@@ -989,6 +990,53 @@ trigger = "f16"
             .unwrap();
         server.abort();
         let _ = fs::remove_file(sock);
+    }
+
+    #[tokio::test]
+    async fn prop_subscribed_shutdown_drains_replies_and_closes() {
+        let reload = test_reload_handle();
+        let state = StateStore::new();
+        let history =
+            HistoryService::with_dir(std::env::temp_dir().join(ulid::Ulid::generate().to_string()));
+        for queued in 0..=12 {
+            let (server, client) = UnixStream::pair().unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let control = ServerControl::ready_for_test(reload.clone(), shutdown_tx);
+            let task = tokio::spawn(handle_client(
+                server,
+                state.clone(),
+                history.clone(),
+                control,
+            ));
+            let (reader, writer) = client.into_split();
+            let mut client = TestClient {
+                lines: BufReader::new(reader).lines(),
+                writer,
+            };
+            client.subscribe().await;
+            assert!(matches!(client.read_event().await, Event::Snapshot { .. }));
+
+            let mut batch = encode_command(&Command::DaemonStatus)
+                .unwrap()
+                .repeat(queued);
+            batch.push_str(&encode_command(&Command::Shutdown).unwrap());
+            client.writer.write_all(batch.as_bytes()).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(1), task)
+                .await
+                .expect("subscribed client remained open")
+                .unwrap()
+                .unwrap();
+            assert!(*shutdown_rx.borrow());
+            for i in 0..=queued {
+                let line = client.lines.next_line().await.unwrap();
+                assert!(line.is_some(), "lost reply {i} with {queued} queued");
+                assert!(matches!(
+                    decode_event(&line.unwrap()).unwrap(),
+                    Event::DaemonStatus { .. }
+                ));
+            }
+            assert!(client.lines.next_line().await.unwrap().is_none());
+        }
     }
 
     #[tokio::test]
@@ -1640,6 +1688,94 @@ trigger = "f16"
                 error: None,
             }],
             error: None,
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_backpressure_releases_the_state_subscription(
+            capacity in 1usize..40, disconnected in proptest::bool::ANY,
+        ) {
+            crate::with_test_clock(async {
+                let (tx, rx) = mpsc::channel(capacity);
+                for i in 0..capacity {
+                    tx.try_send(Event::StatsChanged { dur_ms: i as u64, words: 0 }).unwrap();
+                }
+                if disconnected {
+                    drop(rx);
+                }
+                let (events, subscription) = tokio::sync::broadcast::channel(1);
+                spawn_state_forwarder(subscription, tx, CancellationToken::new(), CancellationToken::new());
+                events.send(StateEvent::StatsChanged { dur_ms: 1, words: 1 }).unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(1), events.closed())
+                    .await.expect("blocked client retained its state receiver");
+            });
+        }
+
+        #[test]
+        fn prop_history_appends_preserve_order_and_payload(
+            texts in proptest::collection::vec("[a-z你好 ]{1,24}", 1..12),
+        ) {
+            crate::with_test_clock(async {
+                let (events, subscription) = tokio::sync::broadcast::channel(texts.len());
+                let (tx, mut rx) = mpsc::channel(texts.len());
+                let task = spawn_history_forwarder(subscription, tx, CancellationToken::new(), CancellationToken::new());
+                let records: Vec<_> = texts.iter().enumerate().map(|(i, text)| {
+                    history_record(&i.to_string(), datetime!(2026-06-20 12:00:00 UTC), text)
+                }).collect();
+                for record in &records {
+                    events.send(HistoryEvent::Appended(Box::new(record.clone()))).unwrap();
+                }
+                drop(events);
+                task.await.unwrap();
+                for expected in records {
+                    match rx.try_recv().unwrap() {
+                        Event::HistoryAppended { record } => assert_eq!(*record, expected),
+                        event => panic!("lost history payload: {event:?}"),
+                    }
+                }
+                assert!(rx.try_recv().is_err());
+            });
+        }
+
+        #[test]
+        fn prop_socket_binding_preserves_existing_files(
+            bytes in proptest::collection::vec(0u8..=255, 0..256),
+        ) {
+            crate::with_test_clock(async {
+                let path = std::env::temp_dir().join(ulid::Ulid::generate().to_string());
+                std::fs::write(&path, &bytes).unwrap();
+                let result = bind(&path).await;
+                let contents = std::fs::read(&path);
+                let _ = std::fs::remove_file(&path);
+                assert!(result.is_err());
+                assert_eq!(contents.unwrap(), bytes);
+            });
+        }
+
+        #[test]
+        fn prop_truncated_tail_is_ignored_only_without_a_newline(
+            text in "[a-z你我]{1,20}", cut in 1usize..128, newline in proptest::bool::ANY,
+        ) {
+            let dir = std::env::temp_dir().join(ulid::Ulid::generate().to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let record = history_record("valid", datetime!(2026-06-20 12:00:00 UTC), &text);
+            let mut bytes = serde_json::to_vec(&record).unwrap();
+            bytes.push(b'\n');
+            bytes.extend_from_within(..cut);
+            if newline {
+                bytes.push(b'\n');
+            }
+            std::fs::write(dir.join("2026-06.jsonl"), bytes).unwrap();
+            let page = HistoryService::with_dir(dir.clone()).page(HistoryQuery::default());
+            std::fs::remove_dir_all(dir).unwrap();
+            if newline {
+                assert!(page.is_err());
+            } else {
+                let page = page.unwrap();
+                assert_eq!(page.len(), 1);
+                assert_eq!(page[0], record);
+            }
         }
     }
 }

@@ -221,17 +221,18 @@ where
 }
 
 async fn request_daemon_shutdown() -> Result<Option<libc::pid_t>> {
+    request_daemon_shutdown_at(&crate::ipc::server::default_socket_path()).await
+}
+
+async fn request_daemon_shutdown_at(socket: &std::path::Path) -> Result<Option<libc::pid_t>> {
     tokio::time::timeout(DAEMON_STATUS_TIMEOUT, async {
-        let mut client =
-            match crate::ipc::client::IpcClient::connect(crate::ipc::server::default_socket_path())
-                .await
-            {
-                Ok(client) => client,
-                Err(error) if crate::ipc::client::connect_error_is_absent(&error) => {
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
-            };
+        let mut client = match crate::ipc::client::IpcClient::connect(socket).await {
+            Ok(client) => client,
+            Err(error) if crate::ipc::client::connect_error_is_absent(&error) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         client.send(&Command::Shutdown).await?;
         parse_shutdown_reply(client.recv().await?).map(Some)
     })
@@ -404,7 +405,7 @@ async fn uds_status() -> Result<Option<DaemonProbe>> {
             } => Ok(ControlFlow::Break(DaemonProbe {
                 line: format!(
                     "daemon: running pid={pid} uptime={} ready={ready} state={state:?} recording={}",
-                    format_duration(uptime_ms),
+                    crate::cli::format_duration(uptime_ms),
                     recording_id.as_deref().unwrap_or("-")
                 ),
                 ready,
@@ -638,20 +639,6 @@ fn xml_escape(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
-}
-
-fn format_duration(ms: u64) -> String {
-    let secs = ms / 1000;
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    if h > 0 {
-        format!("{h}h{m}m{s}s")
-    } else if m > 0 {
-        format!("{m}m{s}s")
-    } else {
-        format!("{s}s")
-    }
 }
 
 #[cfg(test)]
@@ -1128,5 +1115,59 @@ mod tests {
     #[test]
     fn stop_timeout_exceeds_daemon_graceful_shutdown_timeout() {
         assert!(super::DAEMON_EXIT_TIMEOUT > Duration::from_secs(15));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_launchd_preserves_custom_state_home(component in "[a-zA-Z0-9 &<>一二]{1,30}") {
+            let home = std::path::Path::new("/Volumes").join(component);
+            let state = home.join("shuohua");
+            let body = super::plist_body(std::path::Path::new("/bin/shuo"), &state, Some(&home));
+            let vars = body.split_once("<key>XDG_STATE_HOME</key>").unwrap().1;
+            let value = vars.split_once("<string>").unwrap().1.split_once("</string>").unwrap().0;
+            let decoded = value.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+            assert_eq!(decoded, home.to_str().unwrap());
+        }
+
+        #[test]
+        fn prop_start_requires_two_consecutive_ready_probes(
+            // Leave two probes for the ready pair within the 2 s startup budget.
+            states in proptest::collection::vec(0u8..3, 0..=8),
+        ) {
+            crate::with_test_clock(async {
+                let sequence = [states.as_slice(), &[2, 2]].concat();
+                let expected = sequence.windows(2).position(|pair| pair == [2, 2]).unwrap() + 2;
+                let mut probes = 0;
+                super::wait_for_daemon_ready_with(|| {
+                    let code = sequence[probes];
+                    probes += 1;
+                    let probe = (code != 0).then(|| super::DaemonProbe {
+                        line: format!("probe {code}"), ready: code == 2,
+                    });
+                    std::future::ready(Ok(probe))
+                }, || Ok(None)).await.unwrap();
+                assert_eq!(probes, expected);
+            });
+        }
+
+        #[test]
+        fn prop_stop_is_idempotent_when_the_daemon_is_absent(
+            attempts in 1usize..6, name in "[a-z0-9]{1,12}",
+        ) {
+            let dir = std::path::Path::new("/tmp").join(ulid::Ulid::generate().to_string());
+            let socket = dir.join(name);
+            crate::with_test_clock(async {
+                for _ in 0..attempts {
+                    let mut absent = false;
+                    super::stop_with(
+                        || super::request_daemon_shutdown_at(&socket),
+                        |_| panic!("no PID to wait for"),
+                        || panic!("nothing was stopped"),
+                        || absent = true,
+                    ).await.unwrap();
+                    assert!(absent);
+                }
+            });
+        }
     }
 }

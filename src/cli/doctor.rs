@@ -3,9 +3,10 @@ use clap::Args;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use crate::asr::types::{LanguageMode, SessionCtx};
-use crate::asr::AsrProvider;
+use crate::asr::providers::ProviderSetup;
+use crate::config::asr::instance::AsrKind;
 use crate::config::diagnostics::{AsrRuntimeTarget, LlmRuntimeTarget};
+use crate::i18n::tr;
 use crate::ipc::protocol::{Command, Event};
 use crate::platform::permissions::{
     accessibility_trusted, microphone_authorization, MicrophoneAuthorization,
@@ -85,10 +86,6 @@ async fn check_apple_capture_smoke() -> CheckStatus {
 async fn check_apple_capture_smoke() -> CheckStatus {
     println!("voice.apple_capture_smoke: ERROR Apple capture smoke is only implemented on macOS");
     CheckStatus::Error
-}
-
-fn tr(key: &str, vars: &[(&str, String)]) -> String {
-    crate::i18n::tr(key, vars)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,29 +281,24 @@ fn check_hotkey() -> CheckStatus {
             .map(|bindings| (cfg, bindings))
     }) {
         Ok((cfg, bindings)) => {
-            let trigger = bindings
-                .combo_for(crate::hotkey::HotkeyAction::Toggle)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "<missing>".to_string());
-            let cancel = bindings
-                .combo_for(crate::hotkey::HotkeyAction::Cancel)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "<missing>".to_string());
-            let resume = bindings
-                .combo_for(crate::hotkey::HotkeyAction::Resume)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "<missing>".to_string());
+            use crate::hotkey::HotkeyAction;
+            let combo = |action| {
+                bindings
+                    .combo_for(action)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "<missing>".to_string())
+            };
             println!(
                 "hotkey: {}",
                 tr(
                     "cli.doctor.hotkey_ok",
                     &[
                         ("trigger_raw", format!("{:?}", cfg.hotkey.trigger)),
-                        ("trigger", trigger),
+                        ("trigger", combo(HotkeyAction::Toggle)),
                         ("cancel_raw", format!("{:?}", cfg.hotkey.cancel)),
-                        ("cancel", cancel),
+                        ("cancel", combo(HotkeyAction::Cancel)),
                         ("resume_raw", format!("{:?}", cfg.hotkey.resume)),
-                        ("resume", resume)
+                        ("resume", combo(HotkeyAction::Resume))
                     ]
                 )
             );
@@ -374,234 +366,44 @@ async fn check_runtime() -> CheckStatus {
 }
 
 async fn check_asr_runtime(target: AsrRuntimeTarget) -> CheckStatus {
-    let ctx = SessionCtx {
-        language: LanguageMode::Multilingual {
-            hint: vec!["zh-CN".to_string(), "en-US".to_string()],
-        },
-        hotwords: target.hotwords.clone(),
+    let kind = target.instance.kind;
+    let name = kind.as_str();
+    let profiles = target.profiles.join(", ");
+    let hint = |key| {
+        println!(
+            "hint: {}",
+            tr(key, &[("path", target.instance.path.display().to_string())])
+        );
     };
-    match target.instance.kind {
-        crate::config::asr::instance::AsrKind::Apple => check_apple_runtime(target, ctx).await,
-        crate::config::asr::instance::AsrKind::Aliyun => {
-            match crate::asr::providers::aliyun::AliyunProvider::new_from_path_with_overrides(
-                &target.instance.path,
-                Some(&target.overrides),
-            ) {
-                Ok(provider) => {
-                    let caps = provider.caps();
-                    println!(
-                        "{}",
-                        asr_runtime_probe_line(target.instance.kind.as_str(), &target.profiles)
-                    );
-                    match provider.check_runtime(ctx).await {
-                        Ok(()) => println!(
-                            "asr.aliyun.runtime: OK profiles=[{}] hotwords={} multilingual={}",
-                            target.profiles.join(", "),
-                            caps.hotwords,
-                            caps.multilingual
-                        ),
-                        Err(e) => {
-                            println!(
-                                "asr.aliyun.runtime: ERROR profiles=[{}] {e}",
-                                target.profiles.join(", ")
-                            );
-                            println!(
-                                "hint: {}",
-                                tr(
-                                    "cli.doctor.hint_edit_path",
-                                    &[("path", target.instance.path.display().to_string())]
-                                )
-                            );
-                            return CheckStatus::Error;
-                        }
-                    }
-                    CheckStatus::Ok
-                }
-                Err(e) => {
-                    println!(
-                        "asr.aliyun.runtime: ERROR profiles=[{}] {e:#}",
-                        target.profiles.join(", ")
-                    );
-                    println!(
-                        "hint: {}",
-                        tr(
-                            "cli.doctor.hint_edit_path",
-                            &[("path", target.instance.path.display().to_string())]
-                        )
-                    );
-                    CheckStatus::Error
-                }
-            }
-        }
-        crate::config::asr::instance::AsrKind::Doubao => {
-            match crate::asr::providers::doubao::DoubaoProvider::new_from_path_with_overrides(
-                &target.instance.path,
-                Some(&target.overrides),
-            ) {
-                Ok(provider) => {
-                    let caps = provider.caps();
-                    println!(
-                        "{}",
-                        asr_runtime_probe_line(target.instance.kind.as_str(), &target.profiles)
-                    );
-                    match provider.check_runtime(ctx).await {
-                        Ok(()) => println!(
-                            "asr.doubao.runtime: OK profiles=[{}] hotwords={} multilingual={}",
-                            target.profiles.join(", "),
-                            caps.hotwords,
-                            caps.multilingual
-                        ),
-                        Err(e) => {
-                            println!(
-                                "asr.doubao.runtime: ERROR profiles=[{}] {e}",
-                                target.profiles.join(", ")
-                            );
-                            println!(
-                                "hint: {}",
-                                tr(
-                                    "cli.doctor.hint_doubao_runtime",
-                                    &[("path", target.instance.path.display().to_string())]
-                                )
-                            );
-                            return CheckStatus::Error;
-                        }
-                    }
-                    CheckStatus::Ok
-                }
-                Err(e) => {
-                    println!(
-                        "asr.doubao.runtime: ERROR profiles=[{}] {e:#}",
-                        target.profiles.join(", ")
-                    );
-                    println!(
-                        "hint: {}",
-                        tr(
-                            "cli.doctor.hint_edit_path",
-                            &[("path", target.instance.path.display().to_string())]
-                        )
-                    );
-                    CheckStatus::Error
-                }
-            }
-        }
-        crate::config::asr::instance::AsrKind::Tencent => {
-            match crate::asr::providers::tencent::TencentProvider::new_from_path_with_overrides(
-                &target.instance.path,
-                Some(&target.overrides),
-            ) {
-                Ok(provider) => {
-                    let caps = provider.caps();
-                    println!(
-                        "{}",
-                        asr_runtime_probe_line(target.instance.kind.as_str(), &target.profiles)
-                    );
-                    match provider.check_runtime(ctx).await {
-                        Ok(()) => println!(
-                            "asr.tencent.runtime: OK profiles=[{}] hotwords={} multilingual={}",
-                            target.profiles.join(", "),
-                            caps.hotwords,
-                            caps.multilingual
-                        ),
-                        Err(e) => {
-                            println!(
-                                "asr.tencent.runtime: ERROR profiles=[{}] {e}",
-                                target.profiles.join(", ")
-                            );
-                            println!(
-                                "hint: {}",
-                                tr(
-                                    "cli.doctor.hint_edit_path",
-                                    &[("path", target.instance.path.display().to_string())]
-                                )
-                            );
-                            return CheckStatus::Error;
-                        }
-                    }
-                    CheckStatus::Ok
-                }
-                Err(e) => {
-                    println!(
-                        "asr.tencent.runtime: ERROR profiles=[{}] {e:#}",
-                        target.profiles.join(", ")
-                    );
-                    println!(
-                        "hint: {}",
-                        tr(
-                            "cli.doctor.hint_edit_path",
-                            &[("path", target.instance.path.display().to_string())]
-                        )
-                    );
-                    CheckStatus::Error
-                }
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-async fn check_apple_runtime(target: AsrRuntimeTarget, ctx: SessionCtx) -> CheckStatus {
-    match crate::asr::providers::apple::AppleProvider::new_from_path_with_overrides(
-        &target.instance.path,
-        Some(&target.overrides),
-    ) {
-        Ok(provider) => {
-            let caps = provider.caps();
-            println!(
-                "{}",
-                asr_runtime_probe_line(target.instance.kind.as_str(), &target.profiles)
-            );
-            if let Some(notice) = provider.runtime_check_notice() {
-                println!("{}", notice.line);
-            }
-            match provider.check_runtime(ctx).await {
-                Ok(()) => println!(
-                    "asr.apple.runtime: OK profiles=[{}] hotwords={} multilingual={}",
-                    target.profiles.join(", "),
-                    caps.hotwords,
-                    caps.multilingual
-                ),
-                Err(e) => {
-                    println!(
-                        "asr.apple.runtime: ERROR profiles=[{}] {e}",
-                        target.profiles.join(", ")
-                    );
-                    println!(
-                        "hint: {}",
-                        tr(
-                            "cli.doctor.hint_apple_runtime",
-                            &[("path", target.instance.path.display().to_string())]
-                        )
-                    );
-                    return CheckStatus::Error;
-                }
-            }
-            CheckStatus::Ok
-        }
+    let setup = match ProviderSetup::load(&target.instance, Some(&target.overrides)) {
+        Ok(setup) => setup,
         Err(e) => {
-            println!(
-                "asr.apple.runtime: ERROR profiles=[{}] {e:#}",
-                target.profiles.join(", ")
-            );
-            println!(
-                "hint: {}",
-                tr(
-                    "cli.doctor.hint_edit_path",
-                    &[("path", target.instance.path.display().to_string())]
-                )
-            );
-            CheckStatus::Error
+            println!("asr.{name}.runtime: ERROR profiles=[{profiles}] {e:#}");
+            if cfg!(target_os = "macos") || kind != AsrKind::Apple {
+                hint("cli.doctor.hint_edit_path");
+            }
+            return CheckStatus::Error;
         }
+    };
+    let caps = setup.runtime.provider.caps();
+    println!("{}", asr_runtime_probe_line(name, &target.profiles));
+    if let Some(notice) = setup.notice {
+        println!("{}", notice.line);
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn check_apple_runtime(target: AsrRuntimeTarget, _ctx: SessionCtx) -> CheckStatus {
+    if let Err(e) = setup.check_runtime(target.hotwords).await {
+        println!("asr.{name}.runtime: ERROR profiles=[{profiles}] {e}");
+        hint(match kind {
+            AsrKind::Apple => "cli.doctor.hint_apple_runtime",
+            AsrKind::Doubao => "cli.doctor.hint_doubao_runtime",
+            AsrKind::Aliyun | AsrKind::Tencent => "cli.doctor.hint_edit_path",
+        });
+        return CheckStatus::Error;
+    }
     println!(
-        "asr.{}.runtime: ERROR profiles=[{}] Apple ASR provider is only implemented on macOS",
-        target.instance.kind.as_str(),
-        target.profiles.join(", ")
+        "asr.{name}.runtime: OK profiles=[{profiles}] hotwords={} multilingual={}",
+        caps.hotwords, caps.multilingual
     );
-    CheckStatus::Error
+    CheckStatus::Ok
 }
 
 fn asr_runtime_probe_line(provider: &str, profiles: &[String]) -> String {
@@ -683,7 +485,11 @@ async fn check_llm_runtime(target: LlmRuntimeTarget) -> CheckStatus {
 }
 
 async fn check_uds() -> CheckStatus {
-    match tokio::time::timeout(DAEMON_STATUS_TIMEOUT, query_daemon_status()).await {
+    check_uds_at(&crate::ipc::server::default_socket_path()).await
+}
+
+async fn check_uds_at(socket: &std::path::Path) -> CheckStatus {
+    match tokio::time::timeout(DAEMON_STATUS_TIMEOUT, query_daemon_status(socket)).await {
         Ok(Ok(Some(status))) => {
             println!("{status}");
             CheckStatus::Ok
@@ -693,12 +499,7 @@ async fn check_uds() -> CheckStatus {
                 "daemon: {}",
                 tr(
                     "cli.doctor.daemon_not_running",
-                    &[(
-                        "socket",
-                        crate::ipc::server::default_socket_path()
-                            .display()
-                            .to_string()
-                    )]
+                    &[("socket", socket.display().to_string())]
                 )
             );
             CheckStatus::Warning
@@ -720,9 +521,8 @@ async fn check_uds() -> CheckStatus {
     }
 }
 
-async fn query_daemon_status() -> Result<Option<String>> {
-    let socket = crate::ipc::server::default_socket_path();
-    let mut client = match crate::ipc::client::IpcClient::connect(&socket).await {
+async fn query_daemon_status(socket: &std::path::Path) -> Result<Option<String>> {
+    let mut client = match crate::ipc::client::IpcClient::connect(socket).await {
         Ok(client) => client,
         Err(error) if crate::ipc::client::connect_error_is_absent(&error) => return Ok(None),
         Err(error) => return Err(error),
@@ -743,7 +543,7 @@ async fn query_daemon_status() -> Result<Option<String>> {
                     "cli.doctor.daemon_ok",
                     &[
                         ("pid", pid.to_string()),
-                        ("uptime", format_duration(uptime_ms)),
+                        ("uptime", super::format_duration(uptime_ms)),
                         ("state", format!("{state:?}")),
                         (
                             "recording",
@@ -890,20 +690,6 @@ fn check_permissions() -> CheckStatus {
     status
 }
 
-fn format_duration(ms: u64) -> String {
-    let secs = ms / 1000;
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    if h > 0 {
-        format!("{h}h{m}m{s}s")
-    } else if m > 0 {
-        format!("{m}m{s}s")
-    } else {
-        format!("{s}s")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -952,5 +738,23 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn uds_check_runs_inside_cli_runtime() {
         let _ = super::check_uds().await;
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_missing_daemon_is_a_warning_in_cli_runtime(name in "[a-z0-9]{1,12}") {
+            let socket = std::path::Path::new("/tmp").join(ulid::Ulid::generate().to_string()).join(name);
+            crate::with_test_clock(async {
+                assert_eq!(super::check_uds_at(&socket).await, super::CheckStatus::Warning);
+            });
+        }
+
+        #[test]
+        fn prop_invalid_socket_parent_is_an_error(name in "[a-z0-9]{1,12}") {
+            let socket = std::path::Path::new("/dev/null").join(name);
+            crate::with_test_clock(async {
+                assert_eq!(super::check_uds_at(&socket).await, super::CheckStatus::Error);
+            });
+        }
     }
 }

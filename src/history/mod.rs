@@ -1,5 +1,7 @@
 mod assets;
+mod jsonl;
 mod model;
+mod reverse;
 pub(crate) mod stats;
 pub(crate) mod store;
 mod watcher;
@@ -143,6 +145,41 @@ pub mod tests {
             assert_eq!(recv_event(&mut rx), HistoryEvent::Changed);
             assert_no_event(&mut rx);
             let _ = fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn failed_requests_still_publish_external_changes_once() {
+            let dir = temp_dir("reconcile-failed-request");
+            let at = datetime!(2026-06-01 00:00:00 UTC);
+            write_line(&dir, record("a", at, "one"));
+            let service =
+                HistoryService::with_test_hooks(dir.clone(), offset!(+0), TestHooks::default());
+            assert_eq!(service.stats().total.records, 1);
+            let mut rx = service.subscribe();
+            for id in ["b", "c", "d"] {
+                write_line(&dir, record(id, at, "new"));
+                match id {
+                    "b" => assert!(service
+                        .page(HistoryQuery {
+                            before_id: Some("bad cursor".into()),
+                            ..Default::default()
+                        })
+                        .is_err()),
+                    "c" => assert!(service.delete("bad id").is_err()),
+                    _ => {
+                        let path = path_for_month_in_dir(&dir, at);
+                        let mut body = fs::read(&path).unwrap();
+                        body.push(b'{');
+                        fs::write(path, body).unwrap();
+                        assert!(service.append(record("e", at, "two")).is_err());
+                    }
+                }
+                assert_eq!(rx.try_recv().unwrap(), HistoryEvent::Changed);
+                assert_no_event(&mut rx);
+            }
+            assert_eq!(service.stats().total.records, 4);
+            assert_no_event(&mut rx);
+            fs::remove_dir_all(dir).unwrap();
         }
 
         #[test]

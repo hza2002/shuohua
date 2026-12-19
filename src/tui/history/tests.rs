@@ -1836,3 +1836,163 @@ fn cleanup_open_swallows_unrelated_keys() {
     page.on_key(press('C'));
     assert!(page.feed_cleanup_key(press('q')).is_some());
 }
+
+proptest::proptest! {
+    #[test]
+    fn prop_history_appends_preserve_selection_and_unique_ids(
+        incoming in proptest::collection::vec(1u8..16, 1..25), selected in 0usize..4,
+    ) {
+        let mut page = HistoryPage::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for day in 1..=4 {
+            let id = format!("entry-{day}");
+            page.records.push(sample_record(&id, day));
+            ids.insert(id);
+        }
+        page.selected = selected;
+        let pinned = page.selected_record().unwrap().id.clone();
+        for day in incoming {
+            let id = format!("entry-{day}");
+            page.apply_event(&Event::HistoryAppended {
+                record: Box::new(sample_record(&id, day)),
+            }, true);
+            ids.insert(id);
+            assert_eq!(page.records.len(), ids.len());
+            assert_eq!(page.selected_record().unwrap().id, pinned);
+        }
+    }
+
+    #[test]
+    fn prop_search_is_available_only_in_the_records_view(
+        switches in proptest::collection::vec(proptest::bool::ANY, 1..24),
+    ) {
+        let mut page = HistoryPage::new();
+        for switch in switches {
+            if switch {
+                page.on_key(press('s'));
+            }
+            page.start_search();
+            assert_eq!(page.searching, page.view == HistoryView::Records);
+            page.cancel_search();
+        }
+    }
+
+    #[test]
+    fn prop_record_refresh_never_waits_for_hidden_analytics(
+        bursts in proptest::collection::vec(1usize..8, 1..8),
+    ) {
+        let mut page = HistoryPage::new();
+        page.enter_commands();
+        for count in bursts {
+            for _ in 0..count {
+                page.apply_event(&Event::HistoryChanged, true);
+            }
+            page.apply_event(&history_event(vec![]), true);
+            page.apply_event(&Event::HistoryStats { snapshot: stats(0, 0, 0) }, true);
+            let batch = page.refresh_commands();
+            assert!(matches!(batch.as_slice(), [Command::GetHistory { .. }, Command::GetHistoryStats]));
+            assert!(page.refresh_commands().is_empty());
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(48))]
+
+    #[test]
+    fn history_prop_query_only_visible_in_records(
+        query in "[a-z][a-z0-9汉字]{0,14}",
+        width in 40u16..120,
+    ) {
+        let mut page = HistoryPage::new();
+        page.search = query.clone();
+        let theme = TuiTheme::default();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 12)).unwrap();
+
+        for show_query in [false, true] {
+            page.on_key(press('s'));
+            term.draw(|frame| render_history(frame, &page, frame.area(), &theme)).unwrap();
+            let screen = term.backend().to_string();
+            proptest::prop_assert_eq!(screen.contains(&format!("/{query}")), show_query);
+        }
+    }
+
+    #[test]
+    fn history_prop_ready_ranges_are_requested_once(keys in r"[p\[\]]{2,24}") {
+        let mut page = HistoryPage::new();
+        page.view = HistoryView::Analytics;
+        let mut ready = Vec::new();
+
+        for ch in keys.chars() {
+            let command = page.on_key(press(ch)).command;
+            let selection = &page.analytics.selection;
+            let snapshot = analytics_with_anchor(
+                selection.period, &selection.anchor, HistoryStatsStatus::Ready,
+            );
+            if ready.contains(&snapshot) {
+                proptest::prop_assert_eq!(command, None);
+                proptest::prop_assert_eq!(&page.analytics.snapshot, &Some(snapshot));
+            } else {
+                proptest::prop_assert_eq!(command, Some(page.analytics_command()));
+                ready.push(snapshot.clone());
+                page.apply_event(&Event::HistoryAnalytics { snapshot }, true);
+            }
+        }
+    }
+
+    #[test]
+    fn history_prop_refresh_only_fetches_visible_analytics(
+        views in proptest::collection::vec(proptest::bool::ANY, 1..16),
+    ) {
+        let mut page = HistoryPage::new();
+        for visible in views {
+            page.view = if visible { HistoryView::Analytics } else { HistoryView::Records };
+            page.apply_event(&Event::HistoryChanged, true);
+            let commands = page.refresh_commands();
+            proptest::prop_assert_eq!(commands.contains(&page.analytics_command()), visible);
+
+            page.apply_event(&history_event(vec![]), true);
+            page.apply_event(&Event::HistoryStats { snapshot: stats(0, 0, 0) }, true);
+            if visible {
+                let selection = &page.analytics.selection;
+                let snapshot = analytics_with_anchor(
+                    selection.period, &selection.anchor, HistoryStatsStatus::Ready,
+                );
+                page.apply_event(&Event::HistoryAnalytics { snapshot }, true);
+            }
+            proptest::prop_assert!(!page.refresh_in_flight);
+        }
+    }
+
+    #[test]
+    fn history_prop_metric_keys_ignore_case(keys in "[rwda]{1,20}") {
+        let mut lower = HistoryPage::new();
+        let mut upper = HistoryPage::new();
+        lower.view = HistoryView::Analytics;
+        upper.view = HistoryView::Analytics;
+        for ch in keys.chars() {
+            lower.on_key(press(ch));
+            upper.on_key(press(ch.to_ascii_uppercase()));
+            let a = &lower.analytics.selection;
+            let b = &upper.analytics.selection;
+            proptest::prop_assert_eq!(a.visible_metrics, b.visible_metrics);
+            proptest::prop_assert_eq!(a.metric, b.metric);
+        }
+    }
+
+    #[test]
+    fn history_prop_equal_bars_center_under_axis(width in 10usize..181, mask in 1u8..16) {
+        let snapshot = analytics(AnalyticsPeriod::Month, HistoryStatsStatus::Ready);
+        let points = [snapshot.points[0].clone(), snapshot.points[0].clone()];
+        let visible = std::array::from_fn(|i| mask & (1 << i) != 0);
+        let lines = grouped_chart_lines(
+            &points, AnalyticsMetric::Words, visible, width, 6, &TuiTheme::default(),
+        );
+        let axis_width = lines.last().unwrap().width();
+        proptest::prop_assert!(lines[1..].iter().all(|line| line.width() == axis_width));
+        let bars = lines[2].to_string();
+        let left = bars.len() - bars.trim_start().len();
+        let right = bars.len() - bars.trim_end().len();
+        proptest::prop_assert!(left.abs_diff(right) <= 1);
+    }
+}

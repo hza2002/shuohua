@@ -18,11 +18,16 @@ impl PostKind {
 /// Resolve a bare post component id to its kind under `root/post/<id>.toml`.
 /// Returns `None` on missing file, unreadable, unparseable, or missing/invalid `type`
 /// — callers that only need "is this an llm component?" treat all failures as "not llm".
-pub fn resolve_kind_in_root(root: &std::path::Path, id: &str) -> Option<PostKind> {
+pub fn resolve_kind_in_root(root: &Path, id: &str) -> Option<PostKind> {
+    resolve_in_root(root, id).map(|(kind, _)| kind)
+}
+
+pub(crate) fn resolve_in_root(root: &Path, id: &str) -> Option<(PostKind, toml::Value)> {
+    crate::config::inventory::validate_config_file_id(id).ok()?;
     let path = root.join("post").join(format!("{id}.toml"));
     let body = std::fs::read_to_string(&path).ok()?;
     let value: toml::Value = toml::from_str(&body).ok()?;
-    kind_from_value(id, &path, &value).ok()
+    Some((kind_from_value(id, &path, &value).ok()?, value))
 }
 
 pub fn kind_from_value(id: &str, path: &Path, value: &toml::Value) -> anyhow::Result<PostKind> {

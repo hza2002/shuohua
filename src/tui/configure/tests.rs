@@ -1847,6 +1847,29 @@ fn aliyun_saved_model_edit_writes_value_without_linked_reconciliation() {
     assert!(body.contains("speech_noise_threshold = 0.2"), "{body}");
 }
 
+proptest::proptest! {
+    #[test]
+    fn editable_select_cycles_then_appends_at_the_new_end(
+        first in "[a-z中]{1,12}",
+        second in "[a-z中]{1,12}",
+        custom in proptest::bool::ANY,
+        up in proptest::bool::ANY,
+    ) {
+        let control = ControlKind::EditableSelect(vec![first.clone(), second.clone()]);
+        let mut page = ConfigurePage::new();
+        page.begin_edit_for("resource_id", "asr/test.toml".into(), control, &first);
+        if custom {
+            page.feed_edit_key(press(KeyCode::Char('-')));
+        }
+        page.feed_edit_key(press(if up { KeyCode::Up } else { KeyCode::Down }));
+        let expected = if custom { first } else { second };
+        proptest::prop_assert_eq!(page.editing.as_ref().unwrap().cursor, expected.len());
+
+        page.feed_edit_key(press(KeyCode::Char('x')));
+        proptest::prop_assert_eq!(page.editing.unwrap().buffer, format!("{expected}x"));
+    }
+}
+
 #[test]
 fn aliyun_saved_model_editable_preset_still_accepts_custom_text() {
     let dir = TestConfig::new();
@@ -2565,4 +2588,60 @@ fn delete_post_component_blocked_when_referenced_by_profile() {
         page.edit_error
     );
     assert!(path.exists(), "file must still exist after blocked delete");
+}
+
+proptest::proptest! {
+    #[test]
+    fn overview_navigates_only_main_fields(groups in "[mp]{1,32}") {
+        let mut page = ConfigurePage::new();
+        page.module = ConfigureModule::Overview;
+        page.focus = ConfigureFocus::Fields;
+        page.rows = groups.chars().enumerate().map(|(i, ch)| {
+            let group = if ch == 'm' { "main" } else { "profile" };
+            sample_row(group, &i.to_string(), "field", "config.toml")
+        }).collect();
+        proptest::prop_assert_eq!(page.current_len(), groups.matches('m').count());
+        for (i, _) in groups.match_indices('m') {
+            let row = page.selected_settings_row().unwrap();
+            proptest::prop_assert_eq!(&row.field_path, &i.to_string());
+            page.move_selection(1);
+        }
+    }
+}
+
+#[test]
+fn toggle_preserves_cursor_bounds_and_ignores_backspace() {
+    let mut page = ConfigurePage::new();
+    page.begin_edit_for(
+        "voice.auto_paste",
+        "config.toml".into(),
+        ControlKind::Toggle,
+        "false",
+    );
+    page.feed_edit_key(press(KeyCode::Char(' ')));
+    let edit = page.editing.as_ref().unwrap();
+    assert_eq!(edit.cursor, edit.buffer.len());
+    page.feed_edit_key(press(KeyCode::Backspace));
+    assert_eq!(page.editing.as_ref().unwrap().buffer, "true");
+}
+
+#[test]
+fn fixed_theme_ignores_backspace_and_delete() {
+    let dir = TestConfig::new();
+    dir.write_main("[hotkey]\ntrigger = \"f16\"\n");
+    let mut page = dir.configure_page();
+    page.begin_edit_for(
+        "ui.theme_tui",
+        dir.main_path(),
+        ControlKind::Select(vec![String::new(), "catppuccin-latte".into()]),
+        "",
+    );
+    page.feed_edit_key(press(KeyCode::Down));
+    page.feed_edit_key(press(KeyCode::Backspace));
+    page.feed_edit_key(press(KeyCode::Home));
+    page.feed_edit_key(press(KeyCode::Delete));
+    let outcome = page.feed_edit_key(press(KeyCode::Enter));
+    assert!(outcome.reload_config);
+    let contents = std::fs::read_to_string(dir.main_path()).unwrap();
+    assert!(contents.contains("catppuccin-latte"));
 }

@@ -525,80 +525,14 @@ async fn test_saved_component(id: String) -> Result<(), String> {
 }
 
 async fn test_saved_asr_instance(id: String) -> Result<(), String> {
-    use crate::config::asr::instance::AsrKind;
-    let ctx = crate::asr::types::SessionCtx {
-        language: crate::asr::types::LanguageMode::Multilingual {
-            hint: vec!["zh-CN".to_string(), "en-US".to_string()],
-        },
-        hotwords: Vec::new(),
-    };
     let instance =
         crate::config::asr::instance::resolve_instance(&id).map_err(|e| format!("{e:#}"))?;
-    match instance.kind {
-        AsrKind::Aliyun => {
-            let provider =
-                crate::asr::providers::aliyun::AliyunProvider::new_from_path_with_overrides(
-                    &instance.path,
-                    None,
-                )
-                .map_err(|e| format!("{e:#}"))?;
-            match tokio::time::timeout(Duration::from_secs(15), provider.check_runtime(ctx)).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(e.to_string()),
-                Err(_) => Err(crate::t!("tui.configure.asr_create.test_timeout")),
-            }
-        }
-        AsrKind::Doubao => {
-            let provider =
-                crate::asr::providers::doubao::DoubaoProvider::new_from_path_with_overrides(
-                    &instance.path,
-                    None,
-                )
-                .map_err(|e| format!("{e:#}"))?;
-            match tokio::time::timeout(Duration::from_secs(15), provider.check_runtime(ctx)).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(e.to_string()),
-                Err(_) => Err(crate::t!("tui.configure.asr_create.test_timeout")),
-            }
-        }
-        AsrKind::Tencent => {
-            let provider =
-                crate::asr::providers::tencent::TencentProvider::new_from_path_with_overrides(
-                    &instance.path,
-                    None,
-                )
-                .map_err(|e| format!("{e:#}"))?;
-            match tokio::time::timeout(Duration::from_secs(15), provider.check_runtime(ctx)).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(e.to_string()),
-                Err(_) => Err(crate::t!("tui.configure.asr_create.test_timeout")),
-            }
-        }
-        AsrKind::Apple => check_apple_asr_instance(instance.path, ctx).await,
-    }
-}
-
-#[cfg(target_os = "macos")]
-async fn check_apple_asr_instance(
-    path: std::path::PathBuf,
-    ctx: crate::asr::types::SessionCtx,
-) -> Result<(), String> {
-    let provider =
-        crate::asr::providers::apple::AppleProvider::new_from_path_with_overrides(&path, None)
-            .map_err(|e| format!("{e:#}"))?;
-    match tokio::time::timeout(Duration::from_secs(15), provider.check_runtime(ctx)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(e.to_string()),
+    let setup = crate::asr::providers::ProviderSetup::load(&instance, None)
+        .map_err(|e| format!("{e:#}"))?;
+    match tokio::time::timeout(Duration::from_secs(15), setup.check_runtime(Vec::new())).await {
+        Ok(result) => result.map_err(|e| e.to_string()),
         Err(_) => Err(crate::t!("tui.configure.asr_create.test_timeout")),
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn check_apple_asr_instance(
-    _path: std::path::PathBuf,
-    _ctx: crate::asr::types::SessionCtx,
-) -> Result<(), String> {
-    Err("Apple ASR provider is only implemented on macOS".to_string())
 }
 
 /// Kick off a connectivity test in the background; the result comes back as

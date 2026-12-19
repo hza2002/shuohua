@@ -41,12 +41,12 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 use toml::value::Table;
 
@@ -79,42 +79,12 @@ impl DoubaoProvider {
         )?))
     }
 
-    pub fn finalize_timeout_ms(&self) -> u64 {
-        self.config.finalize_timeout_ms
-    }
-
     pub fn options(&self) -> crate::asr::providers::ProviderOptions {
         crate::asr::providers::ProviderOptions {
             local_vad: self.config.local_vad,
             open_timeout_ms: self.config.open_timeout_ms,
             finalize_timeout_ms: self.config.finalize_timeout_ms,
         }
-    }
-
-    pub async fn check_runtime(&self, ctx: SessionCtx) -> Result<(), AsrError> {
-        let (mut session, mut events) = self.open(ctx).await?;
-        // Keep the probe short: it validates init payload + final audio frame
-        // acceptance without trying to assess recognition quality.
-        session.send_pcm(&[0i16; 1600], true).await?;
-        let done = tokio::time::timeout(Duration::from_millis(self.finalize_timeout_ms()), async {
-            while let Some(event) = events.recv().await {
-                match event {
-                    AsrEvent::Done => return Ok(()),
-                    AsrEvent::Error { err } => return Err(err),
-                    AsrEvent::Partial { .. }
-                    | AsrEvent::Segment { .. }
-                    | AsrEvent::Final { .. } => {}
-                }
-            }
-            Err(AsrError::Protocol(
-                "doubao stream closed before done".into(),
-            ))
-        })
-        .await
-        .map_err(|_| AsrError::Timeout);
-        let close_result = session.close().await;
-        done??;
-        close_result
     }
 }
 
@@ -178,7 +148,7 @@ impl AsrProvider for DoubaoProvider {
         let frame = encode_full_client_request(&payload_bytes, 1);
         ws.send(Message::Binary(frame.into()))
             .await
-            .map_err(send_err)?;
+            .map_err(super::send_error)?;
 
         // 启动 session task
         let (cmd_tx, cmd_rx) = mpsc::channel::<PcmCmd>(64);
@@ -208,15 +178,9 @@ fn connect_err(e: tokio_tungstenite::tungstenite::Error) -> AsrError {
     }
 }
 
-fn send_err(e: tokio_tungstenite::tungstenite::Error) -> AsrError {
-    AsrError::Network(format!("ws send: {e}"))
-}
-
 // ============================================================
 // 3. Session
 // ============================================================
-
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 enum PcmCmd {
     Audio { bytes: Vec<u8>, is_last: bool },
@@ -232,10 +196,7 @@ impl AsrSession for DoubaoSession {
     async fn send_pcm(&mut self, pcm: &[i16], is_last: bool) -> Result<(), AsrError> {
         // i16 → u8 BE? No — Doubao bigmodel_async expects pcm_s16le (little endian)
         // per audio.format=pcm + bits=16 + ASR convention. Same as cpal native.
-        let mut bytes = Vec::with_capacity(pcm.len() * 2);
-        for &s in pcm {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
+        let bytes = super::pcm_bytes(pcm);
         super::send_session_command(
             &self.cmd_tx,
             PcmCmd::Audio { bytes, is_last },
@@ -262,8 +223,8 @@ impl Drop for DoubaoSession {
     }
 }
 
-async fn session_task(
-    ws: Ws,
+async fn session_task<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: WebSocketStream<S>,
     mut cmd_rx: mpsc::Receiver<PcmCmd>,
     evt_tx: mpsc::Sender<AsrEvent>,
     cancel: CancellationToken,
@@ -497,11 +458,11 @@ async fn handle_response(
                         text: u.text.clone(),
                         started_at: u
                             .start_time_ms
-                            .map(|ms| started_at + std::time::Duration::from_millis(ms))
+                            .map(|ms| started_at + Duration::from_millis(ms))
                             .unwrap_or(started_at),
                         ended_at: u
                             .end_time_ms
-                            .map(|ms| started_at + std::time::Duration::from_millis(ms))
+                            .map(|ms| started_at + Duration::from_millis(ms))
                             .unwrap_or_else(Instant::now),
                     })
                     .await;
@@ -512,11 +473,9 @@ async fn handle_response(
         if frame.is_last {
             drift.check_final(&result.text);
             if !result.text.is_empty() {
-                let _ = evt_tx
-                    .send(AsrEvent::Final {
-                        text: result.text.clone(),
-                    })
-                    .await;
+                // 末帧的全文已包含未标 definite 的尾句，不能再发送同帧 Partial。
+                let _ = evt_tx.send(AsrEvent::Final { text: result.text }).await;
+                return ResponseAction::Done;
             }
         }
         // Partial 只取尾巴：result.text 是 cumulative 全文，会与已 emit 的
@@ -549,7 +508,7 @@ fn doubao_server_error_summary(payload: &[u8]) -> String {
     let mut parts = Vec::new();
     for name in ["code", "error_code", "message", "error", "msg"] {
         if let Some(text) = value.get(name).and_then(Value::as_str) {
-            let text = sanitize_remote_error_text(text, 256);
+            let text = super::sanitize_remote_error_text(text, 256);
             if !text.is_empty() {
                 parts.push(format!("{name}={text}"));
             }
@@ -560,28 +519,6 @@ fn doubao_server_error_summary(payload: &[u8]) -> String {
     } else {
         format!("doubao server error {}", parts.join(" "))
     }
-}
-
-fn sanitize_remote_error_text(text: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut last_was_space = false;
-    for ch in text.trim().chars() {
-        let mapped = if ch.is_control() { ' ' } else { ch };
-        if mapped.is_whitespace() {
-            if !last_was_space {
-                out.push(' ');
-                last_was_space = true;
-            }
-        } else {
-            out.push(mapped);
-            last_was_space = false;
-        }
-        if out.chars().count() >= max_chars {
-            out.push_str("... [truncated]");
-            break;
-        }
-    }
-    out.trim().to_string()
 }
 
 // ============================================================
@@ -1061,6 +998,26 @@ access_key = "sk"
         assert_eq!(compute_partial_text(&[]), "");
     }
 
+    async fn session_pair() -> (
+        mpsc::Sender<PcmCmd>,
+        mpsc::Receiver<AsrEvent>,
+        WebSocketStream<tokio::io::DuplexStream>,
+    ) {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let (client, server) = tokio::io::duplex(4096);
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        let (evt_tx, evt_rx) = mpsc::channel(8);
+        tokio::spawn(session_task(
+            client,
+            cmd_rx,
+            evt_tx,
+            CancellationToken::new(),
+        ));
+        (cmd_tx, evt_rx, server)
+    }
+
     #[tokio::test]
     async fn last_response_emits_session_final_from_result_text() {
         let body = r#"{"result":{"text":"你好，世界","utterances":[{"text":"你好","definite":true},{"text":"世界","definite":true}]}}"#;
@@ -1087,6 +1044,43 @@ access_key = "sk"
         assert!(matches!(rx.recv().await, Some(AsrEvent::Segment { text, .. }) if text == "世界"));
         assert!(matches!(rx.recv().await, Some(AsrEvent::Final { text }) if text == "你好，世界"));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn last_frame_uses_partial_tail_only_when_final_text_is_empty() {
+        for full_text in ["你好，世界", ""] {
+            let body = json!({"result": {
+                "text": full_text,
+                "utterances": [
+                    {"text": "你好", "definite": true},
+                    {"text": "世界", "definite": false}
+                ]
+            }})
+            .to_string();
+            let mut data = vec![0x11, 0x92, 0x10, 0];
+            data.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            data.extend_from_slice(body.as_bytes());
+            let (tx, mut rx) = mpsc::channel(8);
+            let action = handle_response(
+                &data,
+                Instant::now(),
+                &mut 0,
+                &mut DriftProbe::new(),
+                &mut 0,
+                &tx,
+            )
+            .await;
+            assert!(matches!(action, ResponseAction::Done));
+            assert!(matches!(rx.try_recv(), Ok(AsrEvent::Segment { text, .. }) if text == "你好"));
+            if full_text.is_empty() {
+                assert!(
+                    matches!(rx.try_recv(), Ok(AsrEvent::Partial { text, .. }) if text == "世界")
+                );
+            } else {
+                assert!(matches!(rx.try_recv(), Ok(AsrEvent::Final { text }) if text == full_text));
+            }
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]
@@ -1225,5 +1219,142 @@ access_key = "sk"
         let v = build_full_client_request_payload(&cfg, &ctx);
         assert!(v["request"]["corpus"].is_null());
         assert_eq!(v["audio"]["language"], "zh-CN");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_audio_frame_sequence_is_unique_through_the_last_frame(
+            chunks in proptest::collection::vec(proptest::collection::vec(0u8..=255, 2..64), 1..12),
+        ) {
+            crate::with_test_clock(async {
+                let (tx, _events, mut peer) = session_pair().await;
+                let last = chunks.len();
+                for (i, bytes) in chunks.into_iter().chain([Vec::new()]).enumerate() {
+                    let is_last = i == last;
+                    tx.send(PcmCmd::Audio { bytes: bytes.clone(), is_last }).await.unwrap();
+                    let frame = tokio::time::timeout(Duration::from_secs(1), peer.next()).await
+                        .unwrap().unwrap().unwrap().into_data();
+                    // The opening request owns sequence 1.
+                    let seq = i as i32 + 2;
+                    let expected = if is_last { -seq } else { seq };
+                    assert_eq!(frame[1], if is_last { 0x23 } else { 0x21 });
+                    assert_eq!(&frame[4..8], &expected.to_be_bytes());
+                    assert_eq!(&frame[8..12], &(bytes.len() as u32).to_be_bytes());
+                    assert_eq!(&frame[12..], bytes);
+                }
+            });
+        }
+
+        #[test]
+        fn prop_websocket_close_before_protocol_final_is_an_error(
+            pings in 0usize..8, sent_last in proptest::bool::ANY,
+        ) {
+            crate::with_test_clock(async {
+                let (tx, mut events, mut peer) = session_pair().await;
+                if sent_last {
+                    tx.send(PcmCmd::Audio { bytes: vec![], is_last: true }).await.unwrap();
+                    peer.next().await.unwrap().unwrap();
+                }
+                for i in 0..pings {
+                    peer.send(Message::Ping(vec![i as u8].into())).await.unwrap();
+                }
+                peer.close(None).await.unwrap();
+                let event = tokio::time::timeout(Duration::from_secs(1), events.recv()).await.unwrap();
+                assert!(matches!(event, Some(AsrEvent::Error { err: AsrError::Network(_) })), "{event:?}");
+            });
+        }
+
+        #[test]
+        fn prop_session_final_preserves_provider_corrections(
+            parts in proptest::collection::vec("[a-z你好]{1,12}", 1..6),
+        ) {
+            crate::with_test_clock(async {
+                let expected = format!("{}。", parts.join("，"));
+                let utterances: Vec<_> = parts.iter().map(|text| json!({"text": text, "definite": true})).collect();
+                let body = json!({"result": {"text": expected, "utterances": utterances}}).to_string();
+                let mut frame = vec![0x11, 0x92, 0x10, 0];
+                frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                frame.extend_from_slice(body.as_bytes());
+                let (tx, mut rx) = mpsc::channel(16);
+                let action = handle_response(&frame, Instant::now(), &mut 0, &mut DriftProbe::new(), &mut 0, &tx).await;
+                assert!(matches!(action, ResponseAction::Done));
+                let mut text = String::new();
+                while let Ok(event) = rx.try_recv() {
+                    match event {
+                        AsrEvent::Segment { text: segment, .. } => text.push_str(&segment),
+                        AsrEvent::Final { text: corrected } => text = corrected,
+                        _ => {}
+                    }
+                }
+                assert_eq!(text, expected);
+            });
+        }
+
+
+        #[test]
+        fn prop_cumulative_response_displays_each_utterance_once(
+            prefix in proptest::collection::vec("[a-z你好]{1,8}", 1..6),
+            tail in "[a-z你好]{1,8}", placeholder in proptest::bool::ANY,
+        ) {
+            crate::with_test_clock(async {
+                let mut utterances: Vec<_> = prefix.iter()
+                    .map(|text| json!({"text": text, "definite": true})).collect();
+                if placeholder {
+                    utterances.push(json!({"text": "", "definite": true}));
+                }
+                utterances.push(json!({"text": tail, "definite": false}));
+                let full = format!("{}{tail}", prefix.concat());
+                let body = json!({"result": {"text": full, "utterances": utterances}}).to_string();
+                let mut frame = vec![0x11, 0x90, 0x10, 0];
+                frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                frame.extend_from_slice(body.as_bytes());
+                let (tx, mut rx) = mpsc::channel(16);
+                let action = handle_response(&frame, Instant::now(), &mut 0, &mut DriftProbe::new(), &mut 0, &tx).await;
+                assert!(matches!(action, ResponseAction::Continue));
+                let mut segments = Vec::new();
+                let mut partial = String::new();
+                while let Ok(event) = rx.try_recv() {
+                    match event {
+                        AsrEvent::Segment { text, .. } => segments.push(text),
+                        AsrEvent::Partial { text, .. } => partial = text,
+                        _ => panic!("unexpected response"),
+                    }
+                }
+                assert_eq!(segments, prefix);
+                assert_eq!(partial, tail);
+            });
+        }
+
+        #[test]
+        fn prop_runtime_probe_requires_final_audio_and_done(
+            partials in 0u64..12, terminal in 0u8..4,
+        ) {
+            crate::with_test_clock(async {
+                let (cmd_tx, mut commands) = mpsc::channel(1);
+                let cancel = CancellationToken::new();
+                let session = Box::new(DoubaoSession { cmd_tx, cancel: cancel.clone() });
+                let (events, rx) = mpsc::channel(16);
+                for seq in 0..partials {
+                    events.try_send(AsrEvent::Partial { text: "probe".into(), seq }).unwrap();
+                }
+                match terminal {
+                    0 => events.try_send(AsrEvent::Done).unwrap(),
+                    1 => events.try_send(AsrEvent::Error { err: AsrError::Quota }).unwrap(),
+                    2 => drop(events),
+                    _ => {} // Open stream with no further events.
+                }
+                use super::super::{AsrKind, ProviderSetup};
+                let result = ProviderSetup::probe_session(AsrKind::Doubao, session, rx, 100).await;
+                match terminal {
+                    0 => assert!(result.is_ok()),
+                    1 => assert!(matches!(result, Err(AsrError::Quota))),
+                    2 => assert!(matches!(result, Err(AsrError::Protocol(_)))),
+                    _ => assert!(matches!(result, Err(AsrError::Timeout))),
+                }
+                assert!(cancel.is_cancelled());
+                let PcmCmd::Audio { bytes, is_last } = commands.try_recv().expect("probe omitted final audio");
+                assert!(is_last && !bytes.is_empty());
+            });
+        }
     }
 }

@@ -70,71 +70,48 @@ fn init_i18n_for_cli() {
     crate::i18n::init(&language);
 }
 
+fn format_duration(ms: u64) -> String {
+    let secs = ms / 1000;
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}h{m}m{s}s")
+    } else if m > 0 {
+        format!("{m}m{s}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
 fn localized_command() -> clap::Command {
-    Cli::command()
-        .about(crate::t!("cli.help.about"))
-        .mut_subcommand("doctor", |cmd| {
-            cmd.about(crate::t!("cli.help.doctor.about"))
-                .mut_arg("runtime", |arg| {
-                    arg.help(crate::t!("cli.help.doctor.runtime"))
-                })
-                .mut_arg("apple_capture_smoke", |arg| {
-                    arg.help(crate::t!("cli.help.doctor.apple_capture_smoke"))
-                })
-        })
-        .mut_subcommand("config-template", |cmd| {
-            cmd.about(crate::t!("cli.help.config_template.about"))
-                .mut_arg("out", |arg| {
-                    arg.help(crate::t!("cli.help.config_template.out"))
-                })
-                .mut_arg("lang", |arg| {
-                    arg.help(crate::t!("cli.help.config_template.lang"))
-                })
-        })
-        .mut_subcommand("report", |cmd| {
-            cmd.about(crate::t!("cli.help.report.about"))
-                .mut_arg("recording", |arg| {
-                    arg.help(crate::t!("cli.help.report.recording"))
-                })
-                .mut_arg("out", |arg| arg.help(crate::t!("cli.help.report.out")))
-        })
-        .mut_subcommand("completions", |cmd| {
-            cmd.about(crate::t!("cli.help.completions.about"))
-                .mut_arg("shell", |arg| {
-                    arg.help(crate::t!("cli.help.completions.shell"))
-                })
-        })
-        .mut_subcommand("service", |cmd| {
-            cmd.about(crate::t!("cli.help.service.about"))
-                .mut_subcommand("install", |cmd| {
-                    cmd.about(crate::t!("cli.help.service.install.about"))
-                })
-                .mut_subcommand("uninstall", |cmd| {
-                    cmd.about(crate::t!("cli.help.service.uninstall.about"))
-                })
-                .mut_subcommand("start", |cmd| {
-                    cmd.about(crate::t!("cli.help.service.start.about"))
-                })
-                .mut_subcommand("stop", |cmd| {
-                    cmd.about(crate::t!("cli.help.service.stop.about"))
-                })
-                .mut_subcommand("restart", |cmd| {
-                    cmd.about(crate::t!("cli.help.service.restart.about"))
-                })
-                .mut_subcommand("status", |cmd| {
-                    cmd.about(crate::t!("cli.help.service.status.about"))
-                })
-        })
-        .mut_subcommand("update", |cmd| {
-            cmd.about(crate::t!("cli.help.update.about"))
-                .mut_arg("check", |arg| arg.help(crate::t!("cli.help.update.check")))
-                .mut_arg("allow_major", |arg| {
-                    arg.help(crate::t!("cli.help.update.allow_major"))
-                })
-        })
-        .mut_subcommand("version", |cmd| {
-            cmd.about(crate::t!("cli.help.version.about"))
-        })
+    let mut command = Cli::command().about(crate::t!("cli.help.about"));
+    for (name, args) in [
+        ("doctor", &["runtime", "apple_capture_smoke"][..]),
+        ("config-template", &["out", "lang"]),
+        ("report", &["recording", "out"]),
+        ("completions", &["shell"]),
+        ("service", &[]),
+        ("update", &["check", "allow_major"]),
+        ("version", &[]),
+    ] {
+        let prefix = format!("cli.help.{}", name.replace('-', "_"));
+        command = command.mut_subcommand(name, |cmd| {
+            let mut cmd = cmd.about(crate::t!(&format!("{prefix}.about")));
+            for &key in args {
+                cmd = cmd.mut_arg(key, |arg| arg.help(crate::t!(&format!("{prefix}.{key}"))));
+            }
+            if name == "service" {
+                for action in ["install", "uninstall", "start", "stop", "restart", "status"] {
+                    cmd = cmd.mut_subcommand(action, |sub| {
+                        sub.about(crate::t!(&format!("{prefix}.{action}.about")))
+                    });
+                }
+            }
+            cmd
+        });
+    }
+    command
 }
 
 #[cfg(test)]

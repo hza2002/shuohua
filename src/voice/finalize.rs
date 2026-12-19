@@ -17,6 +17,14 @@ use crate::voice::capture::SegmentCapture;
 use crate::voice::observer::instant_elapsed_ms;
 use crate::voice::CancelSignal;
 
+/// 同一 session 的收集结果。录音、stop drain 和 finalize 只在事件来源与终止条件上不同。
+pub(super) struct SessionTranscript<'a> {
+    pub segments: &'a mut Vec<SegmentCapture>,
+    pub final_text: &'a mut Option<String>,
+    pub partial_text: &'a mut String,
+    pub pending_overlay_segments: &'a mut usize,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct TranscriptDisplay {
     segments: Vec<String>,
@@ -44,6 +52,68 @@ impl TranscriptDisplay {
 
     pub(crate) fn set_partial(&mut self, text: String) {
         self.partial = text;
+    }
+
+    // send_last 之后仍可能有 Partial 和 Segment，沿用录音期间的快照和上屏规则。
+    pub(super) fn apply(
+        &mut self,
+        event: AsrEvent,
+        current: SessionTranscript<'_>,
+        started: Instant,
+        state: &StateStore,
+        recording_id: &str,
+        overlay: Option<&OverlayHandle>,
+    ) -> Result<(), HistoryError> {
+        let command = match event {
+            AsrEvent::Final { text } if text.is_empty() => return Ok(()),
+            AsrEvent::Final { text } => {
+                *current.final_text = Some(text.clone());
+                current.partial_text.clear();
+                let segments = *current.pending_overlay_segments;
+                self.replace_recent_segments(segments, text.clone());
+                state.correct_transcript(recording_id, &self.segments);
+                *current.pending_overlay_segments = 1;
+                OverlayCmd::ReplaceRecentSegments { segments, text }
+            }
+            // seq 由 trace 保留，展示按 provider 的到达顺序更新。
+            AsrEvent::Partial { text, seq: _seq } => {
+                *current.partial_text = text.clone();
+                self.set_partial(text.clone());
+                state.partial(recording_id.to_string(), text.clone());
+                OverlayCmd::SetText {
+                    text,
+                    kind: TextKind::Partial,
+                }
+            }
+            AsrEvent::Segment {
+                text,
+                started_at,
+                ended_at,
+            } => {
+                current.partial_text.clear();
+                state.segment(recording_id.to_string(), text.clone());
+                self.append_segment(text.clone());
+                *current.pending_overlay_segments += 1;
+                current.segments.push(SegmentCapture {
+                    text: text.clone(),
+                    started_at,
+                    ended_at,
+                });
+                OverlayCmd::AppendSegment { text }
+            }
+            AsrEvent::Error { err } => {
+                return Err(HistoryError {
+                    kind: "asr_error".to_string(),
+                    msg: err.to_string(),
+                })
+            }
+            AsrEvent::Done => return Ok(()),
+        };
+        if let Some(overlay) = overlay {
+            overlay.send(command);
+        }
+        emit_stats(self, started, state, recording_id, overlay);
+        Ok(())
     }
 
     pub(crate) fn words(&self) -> u32 {
@@ -93,24 +163,23 @@ pub(crate) async fn finalize_provider_session(
     tokio::pin!(timeout);
     let send_last = session.send_pcm(&[], true);
     tokio::pin!(send_last);
+    let timeout_error = |pending_segments: usize, final_seen: bool| {
+        tracing::warn!(
+            recording_id,
+            timeout_ms = finalize_timeout_ms,
+            pending_segments,
+            final_seen,
+            "ASR finalize timed out"
+        );
+        HistoryError {
+            kind: "asr_timeout".to_string(),
+            msg: "timeout waiting final".to_string(),
+        }
+    };
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => {
-            return Ok(FinalizeOutcome::Canceled);
-        }
-        _ = &mut timeout => {
-            tracing::warn!(
-                recording_id,
-                timeout_ms = finalize_timeout_ms,
-                pending_segments = pending_segments.len(),
-                final_seen = session_final_text.is_some(),
-                "ASR finalize timed out"
-            );
-            return Err(HistoryError {
-                kind: "asr_timeout".to_string(),
-                msg: "timeout waiting final".to_string(),
-            });
-        }
+        _ = cancel.cancelled() => return Ok(FinalizeOutcome::Canceled),
+        _ = &mut timeout => return Err(timeout_error(pending_segments.len(), session_final_text.is_some())),
         result = &mut send_last => {
             if let Err(e) = result {
                 return Err(HistoryError {
@@ -122,136 +191,41 @@ pub(crate) async fn finalize_provider_session(
     }
 
     loop {
-        tokio::select! {
+        let event = tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
-                return Ok(FinalizeOutcome::Canceled);
-            }
-            _ = &mut timeout => {
-                tracing::warn!(
-                    recording_id,
-                    timeout_ms = finalize_timeout_ms,
-                    pending_segments = pending_segments.len(),
-                    final_seen = session_final_text.is_some(),
-                    "ASR finalize timed out"
-                );
-                return Err(HistoryError {
-                    kind: "asr_timeout".to_string(),
-                    msg: "timeout waiting final".to_string(),
-                });
-            }
-            ev = events.recv() => {
-                match ev {
-                    None => {
-                        return Err(HistoryError {
-                            kind: "asr_stream_closed".to_string(),
-                            msg: "ASR event stream closed before Done".to_string(),
-                        });
-                    }
-                    Some(AsrEvent::Final { text }) => {
-                        observed_events.push((
-                            instant_elapsed_ms(recording_started_instant),
-                            AsrEvent::Final { text: text.clone() },
-                        ));
-                        *session_final_text = Some(text.clone());
-                        session_partial_text.clear();
-                        transcript.replace_recent_segments(*pending_overlay_segments, text.clone());
-                        if let Some(overlay) = overlay {
-                            overlay.send(OverlayCmd::ReplaceRecentSegments {
-                                segments: *pending_overlay_segments,
-                                text,
-                            });
-                        }
-                        *pending_overlay_segments = 1;
-                        emit_stats(
-                            transcript,
-                            recording_started_instant,
-                            state,
-                            recording_id,
-                            overlay,
-                        );
-                    }
-                    Some(AsrEvent::Done) => {
-                        observed_events.push((
-                            instant_elapsed_ms(recording_started_instant),
-                            AsrEvent::Done,
-                        ));
-                        return Ok(FinalizeOutcome::Done);
-                    }
-                    Some(AsrEvent::Segment { text, started_at, ended_at }) => {
-                        observed_events.push((
-                            instant_elapsed_ms(recording_started_instant),
-                            AsrEvent::Segment {
-                                text: text.clone(),
-                                started_at,
-                                ended_at,
-                            },
-                        ));
-                        session_partial_text.clear();
-                        state.segment(recording_id.to_string(), text.clone());
-                        // finalize 阶段拿到的 definite segment 也要喂 overlay，
-                        // 否则 Doubao 在 is_last 之后才"升级"出来的尾段全丢。
-                        if let Some(overlay) = overlay {
-                            overlay.send(OverlayCmd::AppendSegment { text: text.clone() });
-                        }
-                        transcript.append_segment(text.clone());
-                        emit_stats(
-                            transcript,
-                            recording_started_instant,
-                            state,
-                            recording_id,
-                            overlay,
-                        );
-                        *pending_overlay_segments += 1;
-                        pending_segments.push(SegmentCapture {
-                            text,
-                            started_at,
-                            ended_at,
-                        });
-                    }
-                    Some(AsrEvent::Partial { text, seq }) => {
-                        observed_events.push((
-                            instant_elapsed_ms(recording_started_instant),
-                            AsrEvent::Partial {
-                                text: text.clone(),
-                                seq,
-                            },
-                        ));
-                        // finalize 阶段 partial 也要喂 overlay：跟录音中
-                        // handle_asr_event 对齐，保证 stop 后 ASR 还有输出时逐字流式
-                        // 可见（LLM 提交兜底是安全网，主力就是这里）。
-                        *session_partial_text = text.clone();
-                        transcript.set_partial(text.clone());
-                        state.partial(recording_id.to_string(), text.clone());
-                        if let Some(overlay) = overlay {
-                            overlay.send(OverlayCmd::SetText {
-                                text,
-                                kind: TextKind::Partial,
-                            });
-                        }
-                        emit_stats(
-                            transcript,
-                            recording_started_instant,
-                            state,
-                            recording_id,
-                            overlay,
-                        );
-                    }
-                    Some(AsrEvent::Error { err }) => {
-                        tracing::error!(recording_id = %recording_id, error = %err, "ASR event error during final");
-                        observed_events.push((
-                            instant_elapsed_ms(recording_started_instant),
-                            AsrEvent::Error { err: err.clone() },
-                        ));
-                        let error = HistoryError {
-                            kind: "asr_error".to_string(),
-                            msg: err.to_string(),
-                        };
-                        *terminal_error = Some(error.clone());
-                        return Err(error);
-                    }
-                }
-            }
+            _ = cancel.cancelled() => return Ok(FinalizeOutcome::Canceled),
+            _ = &mut timeout => return Err(timeout_error(pending_segments.len(), session_final_text.is_some())),
+            event = events.recv() => event,
+        };
+        let Some(event) = event else {
+            return Err(HistoryError {
+                kind: "asr_stream_closed".to_string(),
+                msg: "ASR event stream closed before Done".to_string(),
+            });
+        };
+        if let AsrEvent::Error { err } = &event {
+            tracing::error!(recording_id = %recording_id, error = %err, "ASR event error during final");
+        }
+        observed_events.push((instant_elapsed_ms(recording_started_instant), event.clone()));
+        if matches!(event, AsrEvent::Done) {
+            return Ok(FinalizeOutcome::Done);
+        }
+        let current = SessionTranscript {
+            segments: pending_segments,
+            final_text: session_final_text,
+            partial_text: session_partial_text,
+            pending_overlay_segments,
+        };
+        if let Err(error) = transcript.apply(
+            event,
+            current,
+            recording_started_instant,
+            state,
+            recording_id,
+            overlay,
+        ) {
+            *terminal_error = Some(error.clone());
+            return Err(error);
         }
     }
 }
@@ -279,6 +253,106 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::asr::types::AsrError;
+
+    async fn finish_events(
+        mut session: Box<dyn AsrSession>,
+        mut events: mpsc::Receiver<AsrEvent>,
+        control: &crate::voice::SessionControl,
+        budget_ms: u64,
+        state: &StateStore,
+    ) -> Result<FinalizeOutcome, HistoryError> {
+        finalize_provider_session(
+            &mut session,
+            &mut events,
+            &mut Vec::new(),
+            &mut None,
+            &mut String::new(),
+            &mut 0,
+            budget_ms,
+            control.cancel_signal(),
+            &mut None,
+            Instant::now(),
+            &mut Vec::new(),
+            &mut TranscriptDisplay::new(),
+            state,
+            "rec",
+            None,
+        )
+        .await
+    }
+
+    #[test]
+    fn final_correction_reaches_overlay_and_both_live_and_late_subscribers() {
+        use crate::tui::{page::Page, status::StatusPage};
+        let state = StateStore::new();
+        let (_, mut updates) = state.subscribe_with_snapshot();
+        state.set_recording("rec".into(), time::OffsetDateTime::now_utc());
+        let (overlay, mut commands) = OverlayHandle::channel();
+        let mut display = TranscriptDisplay::new();
+        let mut captured = Vec::new();
+        let mut final_text = None;
+        let mut partial = String::new();
+        let mut pending = 0;
+        let now = Instant::now();
+        let segment = |text: &str| AsrEvent::Segment {
+            text: text.into(),
+            started_at: now,
+            ended_at: now,
+        };
+        for (step, event) in [
+            segment("上一段。"),
+            segment("旧"),
+            AsrEvent::Partial {
+                text: "尾巴".into(),
+                seq: 1,
+            },
+            AsrEvent::Final {
+                text: "修订。".into(),
+            },
+            AsrEvent::Final {
+                text: String::new(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            display
+                .apply(
+                    event,
+                    SessionTranscript {
+                        segments: &mut captured,
+                        final_text: &mut final_text,
+                        partial_text: &mut partial,
+                        pending_overlay_segments: &mut pending,
+                    },
+                    now,
+                    &state,
+                    "rec",
+                    Some(&overlay),
+                )
+                .unwrap();
+            if step == 0 {
+                // 模拟上一段已经结束，下一次 Final 只能修订本段。
+                pending = 0;
+                captured.clear();
+            }
+        }
+        let mut model = crate::overlay::OverlayModel::default();
+        while let Ok(command) = commands.try_recv() {
+            model.apply(command, &Default::default());
+        }
+        let mut live = StatusPage::new();
+        while let Ok(update) = updates.try_recv() {
+            live.apply_event(&update.into(), true);
+        }
+        let (late, _) = state.subscribe_with_snapshot();
+        assert_eq!(final_text.as_deref(), Some("修订。"));
+        assert_eq!(model.segments, ["上一段。", "修订。"]);
+        assert_eq!(live.segments, model.segments);
+        assert_eq!(late.segments, model.segments);
+        assert!(live.partial.is_empty() && late.partial.is_empty() && model.partial.is_empty());
+        assert_eq!((live.words, late.words), (model.words, model.words));
+    }
 
     struct NoopSession;
 
@@ -553,5 +627,103 @@ mod tests {
             "observed ASR event timestamp must be captured during finalize, not recomputed later"
         );
         assert_eq!(*calls.lock().unwrap(), vec![(Vec::new(), true)]);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_provider_error_beats_later_eof_or_done(
+            reason in "[a-z你我]{1,32}", done in proptest::bool::ANY,
+        ) {
+            crate::with_test_clock(async {
+                let (tx, rx) = mpsc::channel(2);
+                let err = AsrError::Server(reason);
+                let expected = err.to_string();
+                tx.try_send(AsrEvent::Error { err }).unwrap();
+                if done {
+                    tx.try_send(AsrEvent::Done).unwrap();
+                }
+                drop(tx);
+                let control = crate::voice::SessionControl::new();
+                let error = finish_events(Box::new(NoopSession), rx, &control, 100, &StateStore::new())
+                    .await.unwrap_err();
+                assert_eq!(error.kind, "asr_error");
+                assert_eq!(error.msg, expected);
+            });
+        }
+
+        #[test]
+        fn prop_eof_without_done_is_never_success(
+            prefix in proptest::collection::vec("[a-z一二三]{1,8}", 0..12),
+        ) {
+            crate::with_test_clock(async {
+                let (tx, rx) = mpsc::channel(prefix.len() + 1);
+                for (seq, text) in prefix.into_iter().enumerate() {
+                    tx.try_send(AsrEvent::Partial { text, seq: seq as u64 }).unwrap();
+                }
+                drop(tx);
+                let control = crate::voice::SessionControl::new();
+                let error = finish_events(Box::new(NoopSession), rx, &control, 100, &StateStore::new())
+                    .await.unwrap_err();
+                assert_eq!(error.kind, "asr_stream_closed");
+            });
+        }
+
+        #[test]
+        fn prop_finalize_deadline_includes_last_send(budget_ms in 1u64..60000) {
+            crate::with_test_clock(async {
+                let (_tx, rx) = mpsc::channel(1);
+                let control = crate::voice::SessionControl::new();
+                let error = tokio::time::timeout(
+                    Duration::from_millis(budget_ms + 10),
+                    finish_events(Box::new(HangingFinalSendSession), rx, &control, budget_ms, &StateStore::new()),
+                ).await.expect("final send exceeded the finalize budget").unwrap_err();
+                assert_eq!(error.kind, "asr_timeout");
+            });
+        }
+
+        #[test]
+        fn prop_last_finalize_partial_remains_visible(
+            revisions in proptest::collection::vec("[a-z你好]{1,8}", 1..12),
+        ) {
+            crate::with_test_clock(async {
+                let state = StateStore::new();
+                state.set_recording("rec".into(), time::OffsetDateTime::UNIX_EPOCH);
+                let (tx, rx) = mpsc::channel(revisions.len() + 1);
+                for (seq, text) in revisions.iter().enumerate() {
+                    tx.try_send(AsrEvent::Partial { text: text.clone(), seq: seq as u64 }).unwrap();
+                }
+                let control = crate::voice::SessionControl::new();
+                let error = finish_events(Box::new(NoopSession), rx, &control, 100, &state).await.unwrap_err();
+                assert_eq!(error.kind, "asr_timeout");
+                assert_eq!(&state.snapshot().partial, revisions.last().unwrap());
+            });
+        }
+
+        #[test]
+        fn prop_stop_survives_finalize_until_idle(
+            before in 0u64..8, after in 0u64..8, repeats in 1usize..6,
+        ) {
+            crate::with_test_clock(async {
+                let (tx, rx) = mpsc::channel(1);
+                let control = crate::voice::SessionControl::new();
+                let state = StateStore::new();
+                let finalizing = finish_events(Box::new(NoopSession), rx, &control, 500, &state);
+                tokio::pin!(finalizing);
+                // Poll through the last send, then stop between two groups of partials.
+                assert!(futures_util::poll!(&mut finalizing).is_pending());
+                for seq in 0..=before + after {
+                    if seq == before {
+                        for _ in 0..repeats {
+                            control.request_stop();
+                        }
+                    }
+                    tx.try_send(AsrEvent::Partial { text: seq.to_string(), seq }).unwrap();
+                    assert!(futures_util::poll!(&mut finalizing).is_pending());
+                }
+                tx.try_send(AsrEvent::Done).unwrap();
+                assert_eq!(finalizing.await.unwrap(), FinalizeOutcome::Done);
+                assert!(futures_util::poll!(Box::pin(control.stopped())).is_ready());
+            });
+        }
     }
 }

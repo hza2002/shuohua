@@ -80,8 +80,8 @@ pub enum AsrEvent {
     /// provider 对当前 ASR session 给出的最终全文。可选事件；provider 不支持
     /// 时 voice 层用已收到的 Segment 拼接结果作为 fallback。
     ///
-    /// 这个事件是 session-scoped，不替代实时 Partial/Segment；它只用于
-    /// session 收口、history 和 post chain 的原始 ASR 文本。
+    /// 非空全文在收口时修订本段展示、history 和 post chain 的原始 ASR 文本。
+    /// 之前的 session 和续写前缀不受影响。
     Final { text: String },
     /// 非取消类错误。voice 模块决定降级策略。
     Error { err: AsrError },

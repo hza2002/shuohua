@@ -45,6 +45,7 @@ preset，APM 固定 16k）；不做 AEC，不接 ScreenCaptureKit system audio�
   - **正确性永远来自电平**（`is_stop_requested()` / `is_cancelled()` / `cancelled()` / `stopped()`），`select!` 的 await 只当唤醒。典型：finalize 只观察 cancel，所以进 Idle 前 engine 必须电平复核一次 stop，否则 finalize 窗口内发来的 stop 会被漏掉。运行态仍用显式 bool（`active` / `stop_requested` / `cancel_requested`）推进。别再开第三条信号或回退到一次性边沿。
   - **terminal latch 只适合「单向、一次性、不可回退」的 stop/cancel。** 未来若加 *可回退* 的控制（如 pause/resume、restart session），那是另一种语义，需要另配原语（如 level-read 的 `watch<bool>` 或 `Notify` 对），**不要**硬塞成第三个 `CancellationToken`——token 无法 un-cancel。
 - **provider 主动 Done 用 `provider_done` 标志收口**：provider 自发 `AsrEvent::Done` 后 engine 不再发 `send_pcm(is_last=true)`、不再等第二个 Done，否则 VadPause 会把自发结束误判成 `asr_timeout`。
+- VAD 分段等待 finalize 或 close 时收到 stop，engine 在收口后优先复核 cancel。若正常停止，仍须更新一次前台应用上下文并发布 Stopping，不能再回到 Idle 或重复发送尾帧。
 - **session 收口集中在 `finalize.rs`**：`Final` / `Segment` / `Done` / timeout / cancel 归一成 `FinalizeOutcome`；结果收齐到 `pending_segments` / `session_final_text`，`pending_overlay_segments` 计数避免重复推 overlay。别把收口逻辑散到 engine 主循环里。
 
 ## Continuous vs VadPause
@@ -88,7 +89,7 @@ preset，APM 固定 16k）；不做 AEC，不接 ScreenCaptureKit system audio�
 - **麦克风可用性靠运行时 watchdog，不靠预检**：`recorder::start()` 同步段只校验 cpal build/play；Continuous 的真正判定是主 select 里一个 duration 首帧 watchdog（PCM 全 ≤ `MIN_NONZERO_AMPLITUDE` 判设备不可用，当前值见 `engine.rs`）。VadPause 初始 Idle 静音是合法状态，不走 no-audio watchdog；只有进入 Active、开始向 ASR 送音频后才适用同类运行时错误语义。阈值不进配置——超过这个窗口几乎一定不是正常设备状态。
 - **Error/Timeout 路径不上屏不写剪贴板**：任意 terminal error → 跳过 post → 跳过 dispatch → history 写失败状态并保留累积 segments。一般 error 写 `status=Error`；ASR finalize 超时写 `status=Timeout` + `error.kind=asr_timeout`。无语音内容的早期失败（启动前失败、ASR 初连失败、watchdog 无音频）只走 overlay/UDS error/log，不写 history。半成品上屏是 bug。
 - **Resume recording 不是 engine pause/resume**：resume 热键只在 daemon 启动一次全新的 recording 前读取最新一条 history，符合条件时把旧 ASR 文本作为 seed 交给 finish。engine 仍是普通 recording 生命周期；不要新增第三个控制信号，也不要在旧 history 上写 checkpoint。
-- **Partial 快照按终态取舍（`PartialTextPolicy`）**：`current.partial_text` 在录音主循环（`handle_asr_event`）和 finalize（`finalize_provider_session`，send_last 之后才到的 partial）两处同源维护——`Partial` 写、`Segment`/`Final` 清。session 收口时只有可恢复终态（`cancel_requested` 或 `error.kind=asr_timeout`）把最后一个 tentative `Partial` 保留进 `SessionCapture.partial_text`；正常完成 / VadPause 中途轮转一律丢弃 tentative partial，不把它当 final ASR。取舍理由：误 ESC / finalize 超时时用户已经在 overlay 看到 partial，丢了会让 `asr.text` 为空、resume 无法恢复；而成功路径必须以 provider 的 `Segment/Final` 为准。`session_text` 的优先级固定 `final_text` > `segments + partial`，避免把已提交段和残余 partial 叠加重复。
+- **Partial 快照**由 `PartialTextPolicy` 按终态取舍。录音主循环、stop drain 和 finalize 共用 `finalize.rs` 的 `TranscriptDisplay::apply` 更新快照、状态和 overlay。`Partial` 写入 `current.partial_text`，`Segment` 和 `Final` 清空它，send_last 之后也遵循同一规则。session 收口时只有可恢复终态（`cancel_requested` 或 `error.kind=asr_timeout`）把最后一个 tentative `Partial` 保留进 `SessionCapture.partial_text`；正常完成 / VadPause 中途轮转一律丢弃 tentative partial，不把它当 final ASR。取舍理由：误 ESC / finalize 超时时用户已经在 overlay 看到 partial，丢了会让 `asr.text` 为空、resume 无法恢复；而成功路径必须以 provider 的 `Segment/Final` 为准。`session_text` 的优先级固定 `final_text` > `segments + partial`，避免把已提交段和残余 partial 叠加重复。
 
 ## 终态与 history 触发
 

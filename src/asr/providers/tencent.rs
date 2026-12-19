@@ -75,40 +75,12 @@ impl TencentProvider {
         )?))
     }
 
-    pub fn finalize_timeout_ms(&self) -> u64 {
-        self.config.finalize_timeout_ms
-    }
-
     pub fn options(&self) -> crate::asr::providers::ProviderOptions {
         crate::asr::providers::ProviderOptions {
             local_vad: self.config.local_vad,
             open_timeout_ms: self.config.open_timeout_ms,
             finalize_timeout_ms: self.config.finalize_timeout_ms,
         }
-    }
-
-    pub async fn check_runtime(&self, ctx: SessionCtx) -> Result<(), AsrError> {
-        let (mut session, mut events) = self.open(ctx).await?;
-        session.send_pcm(&[0i16; 1600], true).await?;
-        let done = tokio::time::timeout(Duration::from_millis(self.finalize_timeout_ms()), async {
-            while let Some(event) = events.recv().await {
-                match event {
-                    AsrEvent::Done => return Ok(()),
-                    AsrEvent::Error { err } => return Err(err),
-                    AsrEvent::Partial { .. }
-                    | AsrEvent::Segment { .. }
-                    | AsrEvent::Final { .. } => {}
-                }
-            }
-            Err(AsrError::Protocol(
-                "tencent stream closed before done".into(),
-            ))
-        })
-        .await
-        .map_err(|_| AsrError::Timeout);
-        let close_result = session.close().await;
-        done??;
-        close_result
     }
 }
 
@@ -134,7 +106,7 @@ impl AsrProvider for TencentProvider {
         let url = signed_url(&self.config, &ctx, &voice_id, now_unix_secs())?;
         let (mut ws, _resp) = tokio_tungstenite::connect_async(url)
             .await
-            .map_err(connect_err)?;
+            .map_err(super::connect_error)?;
 
         match ws.next().await {
             Some(Ok(Message::Text(text))) => validate_open_response(&text)?,
@@ -160,18 +132,6 @@ impl AsrProvider for TencentProvider {
     }
 }
 
-fn connect_err(e: tokio_tungstenite::tungstenite::Error) -> AsrError {
-    use tokio_tungstenite::tungstenite::Error::*;
-    match &e {
-        Http(resp) => match resp.status().as_u16() {
-            401 | 403 => AsrError::Auth(format!("HTTP {}", resp.status())),
-            429 => AsrError::Quota,
-            code => AsrError::Network(format!("HTTP {code}")),
-        },
-        _ => AsrError::Network(e.to_string()),
-    }
-}
-
 enum PcmCmd {
     Audio { bytes: Vec<u8>, is_last: bool },
 }
@@ -184,10 +144,7 @@ pub struct TencentSession {
 #[async_trait]
 impl AsrSession for TencentSession {
     async fn send_pcm(&mut self, pcm: &[i16], is_last: bool) -> Result<(), AsrError> {
-        let mut bytes = Vec::with_capacity(pcm.len() * 2);
-        for &s in pcm {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
+        let bytes = super::pcm_bytes(pcm);
         super::send_session_command(
             &self.cmd_tx,
             PcmCmd::Audio { bytes, is_last },
@@ -539,7 +496,7 @@ fn map_server_error(code: i64, message: &str) -> AsrError {
     } else {
         format!(
             "tencent code {code}: {}",
-            sanitize_remote_error_text(message, 256)
+            super::sanitize_remote_error_text(message, 256)
         )
     };
     match code {
@@ -551,28 +508,6 @@ fn map_server_error(code: i64, message: &str) -> AsrError {
         5000..=5002 => AsrError::Server(detail),
         _ => AsrError::Server(detail),
     }
-}
-
-fn sanitize_remote_error_text(text: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut last_was_space = false;
-    for ch in text.trim().chars() {
-        let mapped = if ch.is_control() { ' ' } else { ch };
-        if mapped.is_whitespace() {
-            if !last_was_space {
-                out.push(' ');
-                last_was_space = true;
-            }
-        } else {
-            out.push(mapped);
-            last_was_space = false;
-        }
-        if out.chars().count() >= max_chars {
-            out.push_str("... [truncated]");
-            break;
-        }
-    }
-    out.trim().to_string()
 }
 
 #[derive(Debug, Deserialize)]

@@ -735,4 +735,16 @@ mod tests {
         assert!(model.visible);
         assert!(model.recording_started.is_some());
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_final_word_count_replaces_the_live_estimate(
+            words in proptest::collection::vec("[a-z]{1,10}", 1..25), estimate in 0u32..1000,
+        ) {
+            let mut model = OverlayModel::default();
+            apply(&mut model, OverlayCmd::SetStats { dur_ms: 1000, words: estimate });
+            apply(&mut model, OverlayCmd::SetText { kind: TextKind::Final, text: words.join(" ") });
+            assert_eq!(model.words, words.len() as u32);
+        }
+    }
 }

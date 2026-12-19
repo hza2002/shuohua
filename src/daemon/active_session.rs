@@ -152,4 +152,25 @@ mod tests {
         assert!(outcome.pipeline.is_empty());
         assert!(outcome.error.is_none());
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_cancel_is_sticky_across_later_stop_requests(
+            actions in proptest::collection::vec(proptest::bool::ANY, 1..32),
+        ) {
+            crate::with_test_clock(async {
+                let (session, control) = session();
+                let mut canceled = false;
+                for cancel in actions {
+                    if cancel {
+                        session.cancel();
+                        canceled = true;
+                    } else {
+                        session.stop();
+                    }
+                    assert_eq!(control.is_cancelled(), canceled);
+                }
+            });
+        }
+    }
 }

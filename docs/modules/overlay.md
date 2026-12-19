@@ -25,6 +25,8 @@ body 布局数值分三类：`[overlay].width` 是用户可调的面板总宽，
 
 **overlay 只镜像 ASR 原文**：整个 recording 生命周期里，ASR 返回的所有事件（Partial/Segment/Final）都增量转发到 overlay——包括 finalize 阶段的 Partial。**不显示任何后处理链路内容**：Thinking 只改状态图标，LLM/post 结果直接上屏不推 overlay。
 
+Mailbox 优先投递结构命令，再投递合并后的统计、临时文本和电平。已确认的段、全文修订和错误会丢弃尚未投递的旧临时文本。开始新录音、隐藏或取消时清空待投递的三类临时值，避免上一段文字或电平在清屏后重新出现。
+
 ## 三条反馈通道
 
 - **Notice**：meta 行（平时显示 `profile: asr → chain`）临时换黄字 warn，默认 3000ms 到点恢复（voice 侧常量 `NOTICE_TTL_MS`）。用于非阻断 warn（post step 失败/超时）。

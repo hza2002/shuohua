@@ -383,7 +383,7 @@ fn display_value(key: &str, value: &toml::Value) -> String {
     }
 }
 
-fn is_secret_key(key: &str) -> bool {
+pub(crate) fn is_secret_key(key: &str) -> bool {
     let key = key.to_lowercase();
     key.contains("key") || key.contains("token") || key.contains("secret")
 }

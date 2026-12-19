@@ -79,13 +79,13 @@ fn rows_for_path(root: &Path, path: &Path, module: InventoryModule) -> Vec<Setti
         .unwrap_or_else(|| toml::Value::Table(Default::default()));
     field_view::field_views(&rel, &spec, &parsed, root)
         .into_iter()
-        .map(|view| row_from_view(module, path, view))
+        .map(|view| row_from_view(module.label(), path.display(), view))
         .collect()
 }
 
-fn row_from_view(module: InventoryModule, path: &Path, view: FieldView) -> SettingsRow {
+pub(super) fn row_from_view(group: &str, source: impl ToString, view: FieldView) -> SettingsRow {
     SettingsRow {
-        group: module.label().to_string(),
+        group: group.to_string(),
         display_key: view.field_path.clone(),
         field_path: view.field_path,
         value: view.effective,
@@ -95,7 +95,7 @@ fn row_from_view(module: InventoryModule, path: &Path, view: FieldView) -> Setti
         editable: view.editable,
         secret: view.secret,
         can_unset: view.can_unset,
-        source: path.display().to_string(),
+        source: source.to_string(),
         description_key: view.description_key,
     }
 }
@@ -113,7 +113,7 @@ fn toml_files(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-fn relative_source_path(path: &Path) -> Option<String> {
+pub(super) fn relative_source_path(path: &Path) -> Option<String> {
     let marker = Path::new("shuohua");
     let mut found = false;
     let mut parts = Vec::new();

@@ -71,6 +71,7 @@ pub enum SessionPhase {
 
 #[derive(Debug, Clone)]
 pub enum StateEvent {
+    Snapshot(Box<StateSnapshot>),
     StateChanged {
         state: DaemonState,
         recording_id: Option<String>,
@@ -229,6 +230,25 @@ impl StateStore {
         inner.snapshot.words =
             crate::text_stats::compute(&inner.snapshot.segments.join("")).words as u32;
         let _ = inner.tx.send(StateEvent::Segment { recording_id, text });
+    }
+
+    /// Segment 事件只能追加。服务端修订已确认的文字时，用同一份快照同步新旧订阅方。
+    pub(crate) fn correct_transcript(&self, recording_id: &str, segments: &[String]) {
+        let mut inner = self.inner.lock().expect("state lock poisoned");
+        let snapshot = &mut inner.snapshot;
+        if !current_recording_matches(snapshot, recording_id)
+            || (snapshot.segments == segments && snapshot.partial.is_empty())
+        {
+            return;
+        }
+        snapshot.segments = segments.to_vec();
+        snapshot.partial.clear();
+        snapshot.words = crate::text_stats::compute(&segments.join("")).words as u32;
+        if inner.tx.receiver_count() > 0 {
+            let _ = inner
+                .tx
+                .send(StateEvent::Snapshot(Box::new(inner.snapshot.clone())));
+        }
     }
 
     pub fn pipeline_step(&self, recording_id: String, step: PipelineStepHistory) {
@@ -426,6 +446,18 @@ mod tests {
     }
 
     #[test]
+    fn corrections_ignore_old_recordings_and_do_not_resend_unchanged_segments() {
+        let store = StateStore::new();
+        store.set_recording("rec".into(), datetime!(2026-06-13 12:00:00 UTC));
+        store.segment("rec".into(), "kept".into());
+        let (before, mut events) = store.subscribe_with_snapshot();
+        store.correct_transcript("previous", &["stale".into()]);
+        store.correct_transcript("rec", &before.segments);
+        assert_eq!(store.snapshot(), before);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
     fn subscribe_with_snapshot_returns_current_state_and_future_events() {
         let store = StateStore::new();
         store.set_recording("01HXYZ".to_string(), datetime!(2026-06-13 12:00:00 UTC));
@@ -514,5 +546,65 @@ mod tests {
         assert_eq!(snapshot.dur_ms, 0);
         assert_eq!(snapshot.words, 0);
         assert!(rx.try_recv().is_err());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_stale_updates_are_invisible(
+            updates in proptest::collection::vec((0u8..3, 1u32..10000), 1..40),
+        ) {
+            let store = StateStore::new();
+            store.set_recording("live".into(), OffsetDateTime::UNIX_EPOCH);
+            store.partial("live".into(), "in progress".into());
+            let (snapshot, mut events) = store.subscribe_with_snapshot();
+            for (kind, value) in updates {
+                match kind {
+                    0 => store.partial("old".into(), value.to_string()),
+                    1 => store.segment("old".into(), value.to_string()),
+                    _ => store.stats("old".into(), u64::from(value), value),
+                }
+                assert_eq!(store.snapshot(), snapshot);
+                assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(12))]
+        #[test]
+        fn prop_snapshot_and_events_cover_every_segment_once(
+            texts in proptest::collection::vec("[你a-z]{1,8}", 2..16), split in 0usize..16,
+        ) {
+            let store = StateStore::new();
+            store.set_recording("rec".into(), datetime!(2026-06-13 12:00:00 UTC));
+            let (before, during) = texts.split_at(split % texts.len());
+            for text in before {
+                store.segment("rec".into(), text.clone());
+            }
+            let (start, ready) = mpsc::channel();
+            let (done, finished) = mpsc::channel();
+            let finished = Mutex::new(finished);
+            store.set_before_subscribe_hook(Arc::new(move || {
+                start.send(()).unwrap();
+                // The writer can only finish here if subscription leaves a gap.
+                let _ = finished.lock().unwrap().recv_timeout(Duration::from_millis(20));
+            }));
+            let (snapshot, mut rx) = std::thread::scope(|scope| {
+                let writer = store.clone();
+                scope.spawn(move || {
+                    ready.recv().unwrap();
+                    for text in during {
+                        writer.segment("rec".into(), text.clone());
+                    }
+                    done.send(()).unwrap();
+                });
+                store.subscribe_with_snapshot()
+            });
+            let mut observed = snapshot.segments;
+            while let Ok(StateEvent::Segment { text, .. }) = rx.try_recv() {
+                observed.push(text);
+            }
+            assert_eq!(observed, texts);
+        }
     }
 }

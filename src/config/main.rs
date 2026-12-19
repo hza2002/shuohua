@@ -759,4 +759,21 @@ coding = ["com.apple.dt.Xcode"]
             &vec!["com.apple.dt.Xcode".to_string()]
         );
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_voice_settings_reject_typos(suffix in "[a-z]{1,12}", delay in 0u32..500) {
+            let body = format!("[hotkey]\ntrigger = 'f16'\n[voice]\nstop_delay_ms = {delay}");
+            assert!(parse(&body).is_ok());
+            let typo = format!("stop_delay_ms{suffix}");
+            let error = parse(&body.replace("stop_delay_ms", &typo)).unwrap_err();
+            assert!(error.to_string().contains(&typo));
+        }
+
+        #[test]
+        fn prop_vad_threshold_is_a_probability(tenths in -100i32..=100) {
+            let body = format!("[hotkey]\ntrigger = 'f16'\n[voice.vad]\nthreshold = {:.1}", f64::from(tenths) / 10.0);
+            assert_eq!(parse(&body).is_ok(), (0..=10).contains(&tenths));
+        }
+    }
 }

@@ -8,7 +8,7 @@ use crate::config::field_view::FieldOrigin;
 use crate::config::theme::TuiTheme;
 use crate::tui::configure::{ConfigureFocus, ConfigureModule, ConfigurePage, Draft};
 use crate::tui::settings::SettingsRow;
-use crate::tui::ui;
+use crate::tui::ui::{self, kv_line, label_span};
 
 pub(super) fn render_page(
     frame: &mut Frame,
@@ -26,7 +26,7 @@ pub(super) fn render_page(
         .split(area);
 
     // Backfill module hit regions (one row per module, starting at cols[0].y + 1).
-    for (idx, _module) in all_modules().iter().enumerate() {
+    for (idx, _module) in super::all_modules_ordered().iter().enumerate() {
         page.hit.borrow_mut().modules.push((
             Rect::new(cols[0].x, cols[0].y + 1 + idx as u16, cols[0].width, 1),
             idx,
@@ -838,7 +838,7 @@ fn field_area_lines(page: &ConfigurePage, theme: &TuiTheme) -> Vec<Line<'static>
 }
 
 pub(super) fn module_nav_lines(page: &ConfigurePage, theme: &TuiTheme) -> Vec<Line<'static>> {
-    all_modules()
+    super::all_modules_ordered()
         .into_iter()
         .map(|module| {
             let selected = module == page.module
@@ -912,15 +912,6 @@ fn block_for_focus(
             .border_style(Style::default().fg(ui::muted(theme)))
             .title_style(Style::default().fg(ui::muted(theme)))
     }
-}
-
-fn all_modules() -> Vec<ConfigureModule> {
-    vec![
-        ConfigureModule::Main,
-        ConfigureModule::Profile,
-        ConfigureModule::AsrProvider,
-        ConfigureModule::PostProcessor,
-    ]
 }
 
 pub(super) fn main_grouped_lines(page: &ConfigurePage, theme: &TuiTheme) -> Vec<Line<'static>> {
@@ -1499,7 +1490,7 @@ pub(super) fn overview_lines(
             label_span("missing", theme),
         ]),
     ];
-    for module in all_modules() {
+    for module in super::all_modules_ordered() {
         let label = module.inventory_module().label();
         let rows_count = page.rows.iter().filter(|row| row.group == label).count();
         let (errors, missing) = page
@@ -1572,29 +1563,6 @@ fn source_name(path: &std::path::Path) -> String {
 }
 
 // ---- shared UI helpers ----
-
-fn kv_line(
-    theme: &TuiTheme,
-    label: impl Into<String>,
-    value: impl Into<String>,
-    color: Color,
-) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            format!("{}: ", label.into()),
-            Style::default().fg(ui::muted(theme)),
-        ),
-        value_span(value.into(), color),
-    ])
-}
-
-fn label_span(text: impl Into<String>, theme: &TuiTheme) -> Span<'static> {
-    Span::styled(text.into(), Style::default().fg(ui::muted(theme)))
-}
-
-fn value_span(text: impl Into<String>, color: Color) -> Span<'static> {
-    Span::styled(text.into(), Style::default().fg(color))
-}
 
 // ---- tests ----
 

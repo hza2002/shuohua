@@ -987,6 +987,73 @@ async fn vad_pause_provider_done_does_not_double_finalize() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn vad_stop_during_finalize_or_close_enters_stopping_once_without_idle() {
+    use crate::state::{SessionPhase, StateEvent};
+
+    for (during_close, cancel) in [(false, false), (true, false), (true, true)] {
+        let (events, rx) = mpsc::channel(1);
+        let (close_started, closing) = oneshot::channel();
+        let (release, close_release) = oneshot::channel();
+        let sent = SentLog::default();
+        let session = Box::new(DelayedCloseSession {
+            sent: sent.clone(),
+            close_started,
+            close_release,
+        });
+        let provider = Arc::new(ScriptedProvider::new(vec![OpenScript::Ok(rx, session)]));
+        let state = StateStore::new();
+        let (_, mut updates) = state.subscribe_with_snapshot();
+        let mut params = make_params(state, None, true, 500);
+        params.vad.pause_silence_ms = 1;
+        let control = SessionControl::new();
+        let (rec, pcm) = make_recorder();
+        let engine = tokio::spawn(drive_engine_with_vad_frames(
+            provider.clone(),
+            params,
+            control.clone(),
+            rec,
+            RecordingMode::VadPause,
+            VecDeque::from([VadFrame::Speech, VadFrame::Silence]),
+        ));
+        pcm.send(signal_frame(800)).unwrap();
+        wait_until_sent_chunks(&sent, 1).await;
+        pcm.send(silence_frame(512)).unwrap();
+        wait_until_last_sent(&sent).await;
+        drain_state_events(&mut updates);
+
+        if !during_close {
+            control.request_stop();
+        }
+        events.send(AsrEvent::Done).await.unwrap();
+        closing.await.unwrap();
+        if during_close {
+            control.request_stop();
+        }
+        if cancel {
+            control.request_cancel();
+        }
+        release.send(()).unwrap();
+        // 保持 PCM 通道打开，排除 EOF 使录音结束的可能。
+        let outcome = engine.await.unwrap().unwrap();
+        assert_eq!(provider.opens(), 1);
+        assert_eq!(outcome.sessions.len(), 1);
+        assert!(outcome.terminal_error.is_none());
+        assert_eq!(outcome.cancel_requested, cancel);
+        let phases: Vec<_> = std::iter::from_fn(|| updates.try_recv().ok())
+            .filter_map(|event| match event {
+                StateEvent::SessionPhase { phase, .. } => Some(phase),
+                _ => None,
+            })
+            .collect();
+        if cancel {
+            assert!(phases.is_empty());
+        } else {
+            assert_eq!(phases, [SessionPhase::Stopping]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn vad_pause_emits_audio_meter_while_finalize_is_waiting() {
     let (event_tx, event_rx) = mpsc::channel(8);
@@ -1570,6 +1637,68 @@ async fn vad_pause_speech_after_long_initial_idle_does_not_trip_no_audio_watchdo
     assert!(sent.lock().unwrap().iter().any(|(_, last)| !*last));
 }
 
+#[test]
+fn session_snapshot_and_audio_retention_follow_asr_events() {
+    use crate::voice::resume::{RecordingStart, ResumeSeed};
+    use proptest::prelude::*;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    proptest!(|(
+        updates in prop::collection::vec((any::<bool>(), "[a-z文]{1,4}"), 1..12),
+        cancel in any::<bool>(),
+        seeded in any::<bool>(),
+    )| {
+        let (tx, rx) = mpsc::channel(1);
+        let provider = Arc::new(ScriptedProvider::new(vec![OpenScript::Ok(
+            rx, Box::new(RecordingSession::default()),
+        )]));
+        let mut params = make_params(StateStore::new(), None, false, 200);
+        if seeded {
+            params.start = RecordingStart::Seed(ResumeSeed { text: "old".into() });
+        }
+        let control = SessionControl::new();
+        let (pcm_tx, pcm_rx) = mpsc::unbounded_channel();
+        let (rec, finish_rx) = RecordingStream::for_test_observe(pcm_rx);
+        pcm_tx.send(signal_frame(480)).unwrap();
+        let run = drive_engine(provider, params, control.clone(), rec, RecordingMode::Continuous);
+        let send = async {
+            for (i, (committed, text)) in updates.iter().enumerate() {
+                let text = text.clone();
+                let event = if *committed {
+                    AsrEvent::Segment { text, started_at: Instant::now(), ended_at: Instant::now() }
+                } else {
+                    AsrEvent::Partial { text, seq: i as u64 + 1 }
+                };
+                tx.send(event).await.unwrap();
+            }
+            if cancel {
+                // 通道只有一个槽，拿回它时 engine 已取走最后一条事件。
+                let _permit = tx.reserve().await.unwrap();
+                control.request_cancel();
+            } else {
+                tx.send(AsrEvent::Done).await.unwrap();
+            }
+        };
+        let (outcome, ()) = runtime.block_on(async { tokio::join!(run, send) });
+        let outcome = outcome.unwrap();
+        prop_assert_eq!(outcome.cancel_requested, cancel);
+        prop_assert!(outcome.terminal_error.is_none());
+
+        let mut expected: String = updates.iter().filter(|(committed, _)| *committed)
+            .map(|(_, text)| text.as_str()).collect();
+        if let (true, Some((false, tail))) = (cancel, updates.last()) {
+            expected.push_str(tail);
+        }
+        let discard = seeded && expected.is_empty();
+        prop_assert_eq!(crate::voice::capture::session_texts(&outcome.sessions).concat(), expected);
+        prop_assert_eq!(finish_rx.try_recv().unwrap(),
+            if discard { FinishMode::Discard } else { FinishMode::Publish });
+    });
+}
+
 /// Cancel 信号：engine 设 cancel_requested、无 terminal_error、不 dispatch。
 #[tokio::test]
 async fn cancel_during_active_marks_cancel_requested() {
@@ -2003,4 +2132,173 @@ async fn continuous_outcome_preserves_audio_ms_invariant() {
     let sum_samples: u64 = outcome.sessions.iter().map(|s| s.audio_samples).sum();
     assert_eq!(sum_samples, outcome.total_audio_samples);
     assert!(outcome.total_audio_samples >= (480 + 960) as u64);
+}
+
+proptest::proptest! {
+    #[test]
+    fn prop_canceled_transcript_keeps_latest_visible_revision(
+        revisions in proptest::collection::vec("[a-z你好]{1,10}", 1..8),
+    ) {
+        crate::with_test_clock(async {
+            let (tx, rx) = mpsc::channel(8);
+            let session = Box::new(RecordingSession::default());
+            let provider = Arc::new(ScriptedProvider::new(vec![OpenScript::Ok(rx, session)]));
+            let params = make_params(StateStore::new(), None, false, 200);
+            let control = SessionControl::new();
+            let (rec, pcm) = make_recorder();
+            pcm.send(signal_frame(480)).unwrap();
+            let engine = tokio::spawn(drive_engine(provider, params, control.clone(), rec, RecordingMode::Continuous));
+            for (seq, text) in revisions.iter().enumerate() {
+                tx.try_send(AsrEvent::Partial { text: text.clone(), seq: seq as u64 }).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            control.request_cancel();
+            let outcome = engine.await.unwrap().unwrap();
+            assert!(outcome.cancel_requested);
+            assert_eq!(outcome.sessions.len(), 1);
+            assert_eq!(&crate::voice::capture::session_text(&outcome.sessions[0]), revisions.last().unwrap());
+        });
+    }
+
+    #[test]
+    fn prop_retained_audio_on_cancel_requires_sent_content(
+        chunks in proptest::collection::vec(1usize..1024, 0..8),
+    ) {
+        crate::with_test_clock(async {
+            let (_tx, rx) = mpsc::channel(1);
+            let session = Box::new(RecordingSession::default());
+            let provider = Arc::new(ScriptedProvider::new(vec![OpenScript::Ok(rx, session)]));
+            let params = make_params(StateStore::new(), None, false, 200);
+            let control = SessionControl::new();
+            let (pcm, input) = mpsc::unbounded_channel();
+            let (rec, finish) = RecordingStream::for_test_observe(input);
+            for &len in &chunks {
+                pcm.send(signal_frame(len)).unwrap();
+            }
+            let engine = tokio::spawn(drive_engine(provider, params, control.clone(), rec, RecordingMode::Continuous));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            control.request_cancel();
+            let outcome = engine.await.unwrap().unwrap();
+            assert!(outcome.cancel_requested);
+            let expected = if chunks.is_empty() { FinishMode::Discard } else { FinishMode::Publish };
+            assert_eq!(finish.try_recv().unwrap(), expected);
+            assert!(finish.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn prop_initial_open_obeys_the_configured_deadline(budget_ms in 1u64..4000) {
+        crate::with_test_clock(async {
+            let (_tx, opened) = mpsc::channel(1);
+            let (open_started, mut started) = oneshot::channel();
+            let (_hold, release) = oneshot::channel();
+            let provider = Arc::new(ScriptedProvider::new(vec![OpenScript::DelayOk {
+                opened, session: Box::new(RecordingSession::default()), open_started, release,
+            }]));
+            let mut params = make_params(StateStore::new(), None, false, 100);
+            params.open_timeout_ms = budget_ms;
+            let (rec, _pcm) = make_recorder();
+            let engine = drive_engine(provider, params, SessionControl::new(), rec, RecordingMode::Continuous);
+            let start = tokio::time::Instant::now();
+            let budget = Duration::from_millis(budget_ms);
+            let outcome = timeout(budget + Duration::from_millis(10), engine)
+                .await.expect("ASR open outlived its deadline");
+            started.try_recv().unwrap();
+            assert!(outcome.is_none());
+            assert!(start.elapsed() >= budget);
+        });
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(16))]
+    #[test]
+    fn prop_initial_silence_has_no_provider_session(
+        chunks in proptest::collection::vec(64usize..1024, 1..10),
+    ) {
+        crate::with_test_clock(async {
+            let provider = Arc::new(ScriptedProvider::new(vec![
+                OpenScript::Err(AsrError::Network("unexpected open".into())),
+            ]));
+            let params = make_params(StateStore::new(), None, true, 200);
+            let control = SessionControl::new();
+            let (rec, pcm) = make_recorder();
+            for len in chunks {
+                pcm.send(vec![0; len]).unwrap();
+            }
+            let engine = tokio::spawn(drive_engine(provider.clone(), params, control.clone(), rec, RecordingMode::VadPause));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            control.request_stop();
+            drop(pcm);
+            let outcome = engine.await.unwrap();
+            assert_eq!(provider.opens(), 0);
+            let outcome = outcome.unwrap();
+            assert!(outcome.sessions.is_empty());
+            assert_eq!(outcome.total_audio_samples, 0);
+        });
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn prop_done_during_stop_delay_never_sends_a_second_final(
+        delay_ms in 10u32..300, offset_ms in 1u32..9,
+    ) {
+        crate::with_test_clock(async {
+            let (tx, rx) = mpsc::channel(1);
+            let sent: SentLog = Arc::default();
+            let session = Box::new(RecordingSession { sent: sent.clone() });
+            let provider = Arc::new(ScriptedProvider::new(vec![OpenScript::Ok(rx, session)]));
+            let mut params = make_params(StateStore::new(), None, false, 200);
+            params.stop_delay_ms = delay_ms;
+            let control = SessionControl::new();
+            let (rec, pcm) = make_recorder();
+            pcm.send(signal_frame(480)).unwrap();
+            let engine = tokio::spawn(drive_engine(provider, params, control.clone(), rec, RecordingMode::Continuous));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            control.request_stop();
+            tokio::time::sleep(Duration::from_millis(u64::from(offset_ms))).await;
+            tx.try_send(AsrEvent::Done).unwrap();
+            let outcome = engine.await.unwrap().unwrap();
+            let calls = sent.lock().unwrap();
+            assert!(!calls.is_empty());
+            assert!(calls.iter().all(|(_, last)| !last));
+            assert!(outcome.terminal_error.is_none());
+        });
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(16))]
+    #[test]
+    fn prop_vad_done_ends_the_session_without_another_final(
+        frames in 1usize..9, stop_after_ms in 1u64..80,
+    ) {
+        crate::with_test_clock(async {
+            let (tx, rx) = mpsc::channel(1);
+            let sent: SentLog = Arc::default();
+            let session = Box::new(AutoDoneSession {
+                sent: sent.clone(), event_tx: tx, done_after_n: frames,
+            });
+            let provider = Arc::new(ScriptedProvider::new(vec![OpenScript::Ok(rx, session)]));
+            let params = make_params(StateStore::new(), None, true, 100);
+            let control = SessionControl::new();
+            let (rec, pcm) = make_recorder();
+            for _ in 0..frames {
+                pcm.send(signal_frame(512)).unwrap();
+            }
+            let engine = tokio::spawn(drive_engine_with_vad_frames(
+                provider, params, control.clone(), rec, RecordingMode::VadPause,
+                VecDeque::from(vec![VadFrame::Speech; frames]),
+            ));
+            tokio::time::sleep(Duration::from_millis(stop_after_ms)).await;
+            control.request_stop();
+            let outcome = engine.await.unwrap().unwrap();
+            let calls = sent.lock().unwrap();
+            assert_eq!(calls.len(), frames, "unexpected send after provider Done");
+            assert!(calls.iter().all(|(_, last)| !last));
+            assert!(outcome.terminal_error.is_none());
+            assert_eq!(outcome.sessions.len(), 1);
+        });
+    }
 }

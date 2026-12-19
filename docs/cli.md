@@ -132,7 +132,8 @@ shuo completions fish > "$(brew --prefix)/share/fish/vendor_completions.d/shuo.f
 - **`doctor` 有退出码语义**：所有本地检查都会尽量跑完；只要存在会阻断正常使用的
   ERROR，命令最终返回非 0。warning / skipped 不影响退出码。`--runtime` 未开启时
   runtime skipped 不算失败；开启后 ASR / LLM runtime 失败算失败。daemon status
-  查询超时为 1s；LLM runtime 单项超时为 15s。
+  查询超时为 1s。ASR runtime 按实例的 `open_timeout_ms` 和 `finalize_timeout_ms`
+  分别限制建连和等待收尾的时间。LLM runtime 单项超时为 15s。
 - **`report` 是安全支持包，不是配置/历史导出**：report 只收普通 `doctor` 输出、
   时间窗内 daemon 日志、launchd plist 和 launchd stdout/stderr tail；不收 config
   文件、history JSONL、retained audio，也不透传 `doctor --runtime`。不带

@@ -991,4 +991,31 @@ mod tests {
         assert!(!wav_path.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_downmix_conserves_the_mean_of_each_frame(
+            channels in 2usize..=12,
+            samples in proptest::collection::vec(-32768i16..=32767, 12..512),
+        ) {
+            let data: Vec<_> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+            let mono = input_to_mono(&data, channels);
+            assert_eq!(mono.len(), data.len() / channels);
+            for (frame, sample) in data.chunks_exact(channels).zip(mono) {
+                let mean = frame.iter().copied().map(f64::from).sum::<f64>() / channels as f64;
+                assert!((mean - f64::from(sample)).abs() < 1e-6);
+            }
+        }
+
+        #[test]
+        fn prop_resampling_duration_ignores_callback_boundaries(
+            frames in 500usize..12000, callback in 64usize..1024,
+        ) {
+            let input = vec![0.25; frames];
+            let split = resample_mono_chunks_to_16k_i16(input.chunks(callback).map(<[_]>::to_vec), 44100);
+            let whole = resample_to_16k_mono_i16(&input, 1, 44100);
+            assert_eq!(split.len(), whole.len());
+            assert_eq!(split.len(), (frames * 160 + 220) / 441);
+        }
+    }
 }

@@ -4,7 +4,7 @@ use anyhow::anyhow;
 
 use crate::config::field_view::{self, ControlKind, FieldOrigin};
 use crate::config::field_write::{self, typed_to_item, TypedInput, WriteError};
-use crate::config::post::{resolve_kind_in_root, PostKind};
+use crate::config::post::{instance::resolve_in_root, PostKind};
 use crate::config::profile_compose_write::{self as write, MoveDir, OverrideSection};
 use crate::config::schema::{self, SchemaId};
 use crate::config::spec::{validate_field, ConfigSpec, FieldSpec, Severity};
@@ -89,53 +89,36 @@ impl ProfileComposer {
 
         // 4. asr overrides
         let asr_section = parsed.get("asr");
-        let (asr_spec, instance_type) = self.resolve_asr_spec(&instance);
+        let asr = self.resolve_asr(&instance);
+        let instance_type = asr
+            .as_ref()
+            .and_then(|(_, value)| value.get("type")?.as_str());
         rows.push(section_header(crate::i18n::tr(
             "tui.configure.composer.section_asr",
-            &[(
-                "instance",
-                instance_type.as_deref().unwrap_or("missing").to_string(),
-            )],
+            &[("instance", instance_type.unwrap_or("missing").to_string())],
         )));
-        match &asr_spec {
-            Some(spec) => {
-                for field in spec.fields() {
-                    if is_skipped_override_field(field) {
-                        continue;
-                    }
-                    rows.push(self.asr_override_row(spec, field, asr_section, &instance));
-                }
-                // Stale `[asr]` override keys not present in the resolved provider
-                // schema (e.g. `app_key` after switching to an Apple instance).
-                // A key is legitimate if either the Profile schema or the ASR
-                // provider schema owns it — only flag keys recognized by neither.
-                let is_profile_field =
-                    |key: &str| profile_spec.field_for_path(&format!("asr.{key}")).is_some();
-                for (key, val) in override_entries(asr_section) {
-                    if is_profile_field(&key) || spec.field_for_path(&key).is_some() {
-                        continue;
-                    }
-                    rows.push(error_override_row(
-                        ComposerRowKind::AsrOverride { field: key.clone() },
-                        &key,
-                        &display_toml(&val),
-                    ));
+        if let Some((spec, component)) = &asr {
+            for field in spec.fields() {
+                if !is_skipped_override_field(field) {
+                    rows.push(self.asr_override_row(spec, field, asr_section, component));
                 }
             }
-            None => {
-                // Typeless/missing instance file: still surface the profile's own
-                // `[asr]` override keys as Error rows, but skip those owned by
-                // the Profile schema (handled by dedicated rows).
-                for (key, val) in override_entries(asr_section) {
-                    if profile_spec.field_for_path(&format!("asr.{key}")).is_some() {
-                        continue;
-                    }
-                    rows.push(error_override_row(
-                        ComposerRowKind::AsrOverride { field: key.clone() },
-                        &key,
-                        &display_toml(&val),
-                    ));
+        }
+        // 切换或丢失 provider 时，保留不再属于当前 schema 的覆盖，供用户清理。
+        if let Some(fields) = asr_section.and_then(toml::Value::as_table) {
+            for (key, value) in fields {
+                if profile_spec.field_for_path(&format!("asr.{key}")).is_some()
+                    || asr
+                        .as_ref()
+                        .is_some_and(|(spec, _)| spec.field_for_path(key).is_some())
+                {
+                    continue;
                 }
+                rows.push(error_override_row(
+                    ComposerRowKind::AsrOverride { field: key.clone() },
+                    key,
+                    value,
+                ));
             }
         }
 
@@ -143,69 +126,57 @@ impl ProfileComposer {
         rows.push(section_header(crate::t!(
             "tui.configure.composer.section_chain"
         )));
-        let chain: Vec<String> = parsed
+        let chain = parsed
             .get("post")
             .and_then(|p| p.get("chain"))
-            .and_then(toml::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .and_then(toml::Value::as_array);
         let overrides_section = parsed.get("post").and_then(|p| p.get("overrides"));
-
         let llm_spec = schema::spec_for(SchemaId::PostLlm);
-        for id in &chain {
-            let kind = resolve_kind_in_root(&self.config_root, id);
+        let mut llm_ids = std::collections::BTreeSet::new();
+        for id in chain.into_iter().flatten().filter_map(toml::Value::as_str) {
+            let resolved = resolve_in_root(&self.config_root, id);
+            let kind = resolved.as_ref().map(|(kind, _)| *kind);
             rows.push(self.chain_member_row(id, kind));
-            if kind == Some(PostKind::Llm) {
+            if let Some((PostKind::Llm, component)) = resolved {
+                llm_ids.insert(id);
                 let member_override = overrides_section.and_then(|o| o.get(id));
-                let component = self.component_value(id);
                 for field in llm_spec.fields() {
-                    if is_skipped_override_field(field) {
-                        continue;
+                    if !is_skipped_override_field(field) {
+                        rows.push(self.llm_override_row(
+                            &llm_spec,
+                            field,
+                            id,
+                            member_override,
+                            Some(&component),
+                        ));
                     }
-                    rows.push(self.llm_override_row(
-                        &llm_spec,
-                        field,
-                        id,
-                        member_override,
-                        component.as_ref(),
-                    ));
                 }
             }
         }
 
-        // 8. Dangling overrides: `[post.overrides.<id>]` for an id that is NOT an
-        // llm member in the chain.
-        let llm_ids: Vec<String> = chain
-            .iter()
-            .filter(|id| resolve_kind_in_root(&self.config_root, id) == Some(PostKind::Llm))
-            .cloned()
-            .collect();
-        let dangling: Vec<(String, toml::value::Table)> = overrides_section
-            .and_then(toml::Value::as_table)
-            .map(|t| {
-                t.iter()
-                    .filter(|(id, _)| !llm_ids.contains(id))
-                    .filter_map(|(id, v)| v.as_table().map(|tbl| (id.clone(), tbl.clone())))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !dangling.is_empty() {
-            rows.push(section_header(crate::t!(
-                "tui.configure.composer.section_dangling"
-            )));
-            for (id, tbl) in dangling {
-                for (field, val) in tbl {
+        if let Some(overrides) = overrides_section.and_then(toml::Value::as_table) {
+            let mut show_header = true;
+            for (id, item) in overrides {
+                let Some(fields) = item.as_table() else {
+                    continue;
+                };
+                for (field, value) in fields {
+                    if llm_ids.contains(id.as_str()) && llm_spec.field_for_path(field).is_some() {
+                        continue;
+                    }
+                    if show_header {
+                        rows.push(section_header(crate::t!(
+                            "tui.configure.composer.section_dangling"
+                        )));
+                        show_header = false;
+                    }
                     rows.push(error_override_row(
                         ComposerRowKind::LlmOverride {
                             member_id: id.clone(),
                             field: field.clone(),
                         },
                         &format!("{id}.{field}"),
-                        &display_toml(&val),
+                        value,
                     ));
                 }
             }
@@ -214,33 +185,15 @@ impl ProfileComposer {
         rows
     }
 
-    /// Resolve the provider spec for the current asr instance, plus its declared
-    /// `type` (for the section header). Returns `(None, None)` when the instance
-    /// file is missing or typeless.
-    fn resolve_asr_spec(&self, instance: &str) -> (Option<ConfigSpec>, Option<String>) {
-        if instance.is_empty() {
-            return (None, None);
-        }
+    fn resolve_asr(&self, instance: &str) -> Option<(ConfigSpec, toml::Value)> {
+        crate::config::inventory::validate_config_file_id(instance).ok()?;
         let path = self
             .config_root
             .join("asr")
             .join(format!("{instance}.toml"));
-        let Some(value) = parse_existing(&path) else {
-            return (None, None);
-        };
-        let instance_type = value
-            .get("type")
-            .and_then(toml::Value::as_str)
-            .map(str::to_string);
-        match schema::asr_spec_for_value(instance, &path, &value) {
-            Ok(spec) => (Some(spec), instance_type),
-            Err(_) => (None, instance_type),
-        }
-    }
-
-    fn component_value(&self, id: &str) -> Option<toml::Value> {
-        let path = self.config_root.join("post").join(format!("{id}.toml"));
-        parse_existing(&path)
+        let value = parse_existing(&path)?;
+        let spec = schema::asr_spec_for_value(instance, &path, &value).ok()?;
+        Some((spec, value))
     }
 
     fn name_row(&self, spec: &ConfigSpec, parsed: &toml::Value) -> ComposerRow {
@@ -302,16 +255,9 @@ impl ProfileComposer {
         spec: &ConfigSpec,
         field: &FieldSpec,
         section: Option<&toml::Value>,
-        _instance: &str,
+        component: &toml::Value,
     ) -> ComposerRow {
-        let component = {
-            let instance = section
-                .and_then(|s| s.get("instance"))
-                .and_then(toml::Value::as_str)
-                .unwrap_or("");
-            self.component_value(instance)
-        };
-        let (value, origin) = resolve_field(section, component.as_ref(), spec, field);
+        let (value, origin) = resolve_field(section, Some(component), spec, field);
         let row = self.spec_row(spec, field, field.name(), value, origin, None);
         ComposerRow {
             row,
@@ -418,8 +364,7 @@ impl ProfileComposer {
             }
             ComposerRowKind::AsrOverride { field } => {
                 let instance = self.current_instance();
-                let (spec, _) = self.resolve_asr_spec(&instance);
-                let spec = spec.ok_or_else(|| {
+                let (spec, _) = self.resolve_asr(&instance).ok_or_else(|| {
                     anyhow!("asr instance {instance:?} has no resolvable provider schema")
                 })?;
                 validate_override(&spec, &field, &input)?;
@@ -467,6 +412,9 @@ impl ProfileComposer {
             ComposerRowKind::AsrInstance => {
                 unset_field(&self.profile_path, "asr.instance", SchemaId::Profile)?;
             }
+            ComposerRowKind::Hotwords => {
+                unset_field(&self.profile_path, "asr.hotwords", SchemaId::Profile)?;
+            }
             _ => {}
         }
         self.refresh();
@@ -479,19 +427,37 @@ impl ProfileComposer {
         Ok(())
     }
 
+    fn selected_member(&self) -> Option<(usize, &str)> {
+        let ComposerRowKind::ChainMember { id, .. } = self.selected_kind()? else {
+            return None;
+        };
+        let index = self.rows[..self.selected]
+            .iter()
+            .filter(|row| matches!(row.kind, ComposerRowKind::ChainMember { .. }))
+            .count();
+        Some((index, id))
+    }
+
     pub fn remove_selected_member(&mut self) -> anyhow::Result<()> {
-        if let Some(ComposerRowKind::ChainMember { id, .. }) = self.selected_kind().cloned() {
-            write::remove_chain_member(&self.profile_path, &id)?;
+        if let Some((index, id)) = self.selected_member() {
+            write::remove_chain_member(&self.profile_path, index, id)?;
             self.refresh();
         }
         Ok(())
     }
 
     pub fn move_selected_member(&mut self, dir: MoveDir) -> anyhow::Result<()> {
-        if let Some(ComposerRowKind::ChainMember { id, .. }) = self.selected_kind().cloned() {
-            if let Some(idx) = self.chain_index_of(&id) {
-                write::move_chain_member(&self.profile_path, idx, dir)?;
-                self.refresh();
+        if let Some((index, id)) = self.selected_member() {
+            let target = write::move_chain_member(&self.profile_path, index, id, dir)?;
+            self.refresh();
+            if let Some((row, _)) = self
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| matches!(row.kind, ComposerRowKind::ChainMember { .. }))
+                .nth(target)
+            {
+                self.selected = row;
             }
         }
         Ok(())
@@ -539,6 +505,7 @@ impl ProfileComposer {
                 }
                 path.file_stem()
                     .and_then(|s| s.to_str())
+                    .filter(|id| crate::config::inventory::is_valid_config_file_stem(id))
                     .map(str::to_string)
             })
             .collect();
@@ -558,14 +525,6 @@ impl ProfileComposer {
             .and_then(toml::Value::as_str)
             .unwrap_or("")
             .to_string()
-    }
-
-    fn chain_index_of(&self, id: &str) -> Option<usize> {
-        parse_file(&self.profile_path)
-            .get("post")
-            .and_then(|p| p.get("chain"))
-            .and_then(toml::Value::as_array)
-            .and_then(|arr| arr.iter().position(|v| v.as_str() == Some(id)))
     }
 }
 
@@ -653,18 +612,27 @@ fn section_header(label: String) -> ComposerRow {
     }
 }
 
-fn error_override_row(kind: ComposerRowKind, display_key: &str, value: &str) -> ComposerRow {
+fn error_override_row(
+    kind: ComposerRowKind,
+    display_key: &str,
+    value: &toml::Value,
+) -> ComposerRow {
+    let secret = crate::config::inventory::is_secret_key(display_key);
     ComposerRow {
         row: SettingsRow {
             group: String::new(),
             field_path: display_key.to_string(),
             display_key: display_key.to_string(),
-            value: value.to_string(),
+            value: if secret {
+                crate::config::spec::SECRET_MASK.to_string()
+            } else {
+                display_toml(value)
+            },
             default_value: String::new(),
             origin: FieldOrigin::Error,
             control: ControlKind::ReadOnly,
             editable: false,
-            secret: false,
+            secret,
             can_unset: true,
             source: String::new(),
             description_key: None,
@@ -673,15 +641,8 @@ fn error_override_row(kind: ComposerRowKind, display_key: &str, value: &str) -> 
     }
 }
 
-fn override_entries(section: Option<&toml::Value>) -> Vec<(String, toml::Value)> {
-    section
-        .and_then(toml::Value::as_table)
-        .map(|t| t.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default()
-}
-
 fn display_field(field: &FieldSpec, value: &toml::Value) -> String {
-    if value.is_array() {
+    if !field.is_secret() && value.is_array() {
         return display_toml(value);
     }
     field.display_value(value)
@@ -760,6 +721,130 @@ mod tests {
     const DOUBAO: &str = "type=\"doubao\"\napp_key=\"a\"\naccess_key=\"b\"\n";
     const DEEPSEEK: &str = "type=\"llm\"\nname=\"deepseek\"\nbase_url=\"https://x\"\napi_key=\"k\"\nmodel=\"deepseek-chat\"\nprompt=\"{{text}}\"\n";
     const ZH: &str = "type=\"rule\"\npatterns=[]\n";
+
+    #[test]
+    fn asr_fields_inherit_from_the_selected_asr_instance() {
+        let profile = "[asr]\ninstance='shared'\n";
+        let provider = format!("{DOUBAO}resource_id = 'my-asr'\n");
+        let root = root_with(
+            &[("default", profile)],
+            &[("shared", &provider)],
+            &[("shared", "type = 'rule'\nresource_id = 'other'\n")],
+        );
+        let composer = ProfileComposer::load(root.join("profile/default.toml"), &root);
+        let row = composer
+            .rows()
+            .iter()
+            .find(|r| r.row.field_path == "resource_id")
+            .unwrap();
+        assert_eq!(row.row.value, "my-asr");
+        assert_eq!(row.row.origin, FieldOrigin::Default);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_override_rows_keep_secrets_masked() {
+        let profile = "[asr]\ninstance = 'apple'\napp_key = 'stale'\n[post.overrides.missing]\napi_key = 'stale'\n";
+        let root = root_with(&[("default", profile)], &[("apple", "type='apple'")], &[]);
+        let composer = ProfileComposer::load(root.join("profile/default.toml"), &root);
+        let errors: Vec<_> = composer
+            .rows()
+            .iter()
+            .filter(|r| r.row.origin == FieldOrigin::Error)
+            .collect();
+        assert_eq!(errors.len(), 2);
+        for row in errors {
+            assert!(row.row.secret);
+            assert_eq!(row.row.value, crate::config::spec::SECRET_MASK);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hotwords_reset_removes_only_the_selected_field() {
+        let profile = "asr = { instance = 'doubao', hotwords = ['test'], enable_itn = false }\n";
+        let root = root_with(&[("default", profile)], &[("doubao", DOUBAO)], &[]);
+        let path = root.join("profile/default.toml");
+        let mut composer = ProfileComposer::load(path.clone(), &root);
+        composer.selected = composer
+            .rows()
+            .iter()
+            .position(|r| matches!(r.kind, ComposerRowKind::Hotwords))
+            .unwrap();
+        composer.reset_selected().unwrap();
+        let value = parse_file(&path);
+        assert!(value["asr"].get("hotwords").is_none());
+        assert_eq!(value["asr"]["enable_itn"].as_bool(), Some(false));
+        assert_eq!(value["asr"]["instance"].as_str(), Some("doubao"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn drop_invalid_handles_unknown_keys_on_active_llm_members_once() {
+        let profile = "[asr]\ninstance='doubao'\n[post]\nchain=['a','a']\n[post.overrides.a]\nold_api_key='obsolete'\nmodel='keep'\n";
+        let root = root_with(
+            &[("default", profile)],
+            &[("doubao", DOUBAO)],
+            &[("a", DEEPSEEK)],
+        );
+        let path = root.join("profile/default.toml");
+        let mut composer = ProfileComposer::load(path.clone(), &root);
+        assert_eq!(
+            composer.invalid_overrides(),
+            [(OverrideSection::Overrides("a".into()), "old_api_key".into())]
+        );
+        assert!(composer
+            .rows()
+            .iter()
+            .all(|row| !row.row.value.contains("obsolete")));
+        composer.drop_all_invalid().unwrap();
+        let value = parse_file(&path);
+        assert_eq!(
+            value["post"]["overrides"]["a"]["model"].as_str(),
+            Some("keep")
+        );
+        assert!(value["post"]["overrides"]["a"].get("old_api_key").is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repeated_member_actions_target_the_selected_occurrence() {
+        let profile = "[asr]\ninstance = 'doubao'\n[post]\nchain = ['a', 'b', 'a']\n[post.overrides.a]\nmodel = 'custom'\n";
+        let root = root_with(
+            &[("default", profile)],
+            &[("doubao", DOUBAO)],
+            &[("a", DEEPSEEK), ("b", ZH)],
+        );
+        let path = root.join("profile/default.toml");
+        let read = || {
+            crate::config::profile::parse(&fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .post
+        };
+        let mut composer = ProfileComposer::load(path.clone(), &root);
+        let last_a = |c: &ProfileComposer| {
+            c.rows()
+                .iter()
+                .rposition(
+                    |r| matches!(&r.kind, ComposerRowKind::ChainMember { id, .. } if id == "a"),
+                )
+                .unwrap()
+        };
+        composer.selected = last_a(&composer);
+        composer.move_selected_member(MoveDir::Up).unwrap();
+        assert_eq!(read().chain, ["a", "a", "b"]);
+        assert_eq!(composer.selected, last_a(&composer));
+        composer.move_selected_member(MoveDir::Down).unwrap();
+        assert_eq!(read().chain, ["a", "b", "a"]);
+        assert_eq!(composer.selected, last_a(&composer));
+        composer.remove_selected_member().unwrap();
+        assert_eq!(read().chain, ["a", "b"]);
+        assert!(read().overrides.contains_key("a"));
+        composer.selected = last_a(&composer);
+        composer.remove_selected_member().unwrap();
+        assert!(!read().overrides.contains_key("a"));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn resolves_inherited_override_and_dangling() {

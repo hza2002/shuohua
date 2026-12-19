@@ -1,3 +1,4 @@
+use crate::config::asr::instance::AsrKind;
 use crate::config::spec::{ConfigSpec, FieldSpec};
 
 use crate::config::asr::options::{
@@ -110,683 +111,287 @@ pub fn spec_for_config_file(
     spec_for_path(rel).map(Ok)
 }
 
-fn field(kind: fn(&'static str) -> FieldSpec, name: &'static str) -> FieldSpec {
-    kind(name).description_key(description_key(name))
+// 字段路径同时决定 i18n key。少数 provider 和 theme 字段使用独立命名空间。
+macro_rules! field {
+    ($kind:ident, $name:literal $(, $prefix:literal)?) => {
+        FieldSpec::$kind($name).description_key(concat!("config.field.", $($prefix,)? $name, ".description"))
+    };
 }
 
-fn description_key(name: &str) -> &'static str {
-    match name {
-        "hotkey" => "config.field.hotkey.description",
-        "hotkey.trigger" => "config.field.hotkey.trigger.description",
-        "hotkey.cancel" => "config.field.hotkey.cancel.description",
-        "hotkey.resume" => "config.field.hotkey.resume.description",
-        "voice" => "config.field.voice.description",
-        "voice.stop_delay_ms" => "config.field.voice.stop_delay_ms.description",
-        "voice.record_audio" => "config.field.voice.record_audio.description",
-        "voice.auto_paste" => "config.field.voice.auto_paste.description",
-        "voice.preprocess" => "config.field.voice.preprocess.description",
-        "voice.preprocess.backend" => "config.field.voice.preprocess.backend.description",
-        "voice.vad" => "config.field.voice.vad.description",
-        "voice.vad.backend" => "config.field.voice.vad.backend.description",
-        "voice.vad.threshold" => "config.field.voice.vad.threshold.description",
-        "voice.vad.pause_silence_ms" => "config.field.voice.vad.pause_silence_ms.description",
-        "voice.vad.pre_roll_ms" => "config.field.voice.vad.pre_roll_ms.description",
-        "voice.vad.max_overlap_ms" => "config.field.voice.vad.max_overlap_ms.description",
-        "voice.vad.min_start_voiced_frames" => {
-            "config.field.voice.vad.min_start_voiced_frames.description"
-        }
-        "dev" => "config.field.dev.description",
-        "dev.vad_trace" => "config.field.dev.vad_trace.description",
-        "dev.apple_backend_trace" => "config.field.dev.apple_backend_trace.description",
-        "post" => "config.field.post.description",
-        "post.timeout_ms" => "config.field.post.timeout_ms.description",
-        "profile" => "config.field.profile.description",
-        "ui" => "config.field.ui.description",
-        "ui.language" => "config.field.ui.language.description",
-        "ui.theme" => "config.field.ui.theme.description",
-        "ui.theme_tui" => "config.field.ui.theme_tui.description",
-        "ui.theme_overlay" => "config.field.ui.theme_overlay.description",
-        "overlay" => "config.field.overlay.description",
-        "overlay.position" => "config.field.overlay.position.description",
-        "overlay.width" => "config.field.overlay.width.description",
-        "overlay.max_text_lines" => "config.field.overlay.max_text_lines.description",
-        "palette" => "config.field.theme.palette.description",
-        "foreground" => "config.field.theme.foreground.description",
-        "muted" => "config.field.theme.muted.description",
-        "accent" => "config.field.theme.accent.description",
-        "success" => "config.field.theme.success.description",
-        "warning" => "config.field.theme.warning.description",
-        "error" => "config.field.theme.error.description",
-        "info" => "config.field.theme.info.description",
-        "highlight" => "config.field.theme.highlight.description",
-        "border" => "config.field.theme.border.description",
-        "border_focus" => "config.field.theme.border_focus.description",
-        "segment" => "config.field.theme.segment.description",
-        "overlay.macos" => "config.field.theme.overlay.macos.description",
-        "overlay.macos.glass_variant" => {
-            "config.field.theme.overlay.macos.glass_variant.description"
-        }
-        "overlay.macos.glass_style" => "config.field.theme.overlay.macos.glass_style.description",
-        "overlay.macos.subdued" => "config.field.theme.overlay.macos.subdued.description",
-        "overlay.macos.background_blur_radius" => {
-            "config.field.theme.overlay.macos.background_blur_radius.description"
-        }
-        "overlay.surface" => "config.field.theme.overlay.surface.description",
-        "overlay.surface.background" => "config.field.theme.overlay.surface.background.description",
-        "overlay.surface.background_alpha" => {
-            "config.field.theme.overlay.surface.background_alpha.description"
-        }
-        "overlay.surface.corner_radius" => {
-            "config.field.theme.overlay.surface.corner_radius.description"
-        }
-        "overlay.text" => "config.field.theme.overlay.text.description",
-        "overlay.text.primary" => "config.field.theme.overlay.text.primary.description",
-        "overlay.text.secondary" => "config.field.theme.overlay.text.secondary.description",
-        "overlay.text.tertiary" => "config.field.theme.overlay.text.tertiary.description",
-        "overlay.text.segment" => "config.field.theme.overlay.text.segment.description",
-        "overlay.text.notice" => "config.field.theme.overlay.text.notice.description",
-        "overlay.text.error" => "config.field.theme.overlay.text.error.description",
-        "overlay.state" => "config.field.theme.overlay.state.description",
-        "overlay.state.idle" => "config.field.theme.overlay.state.idle.description",
-        "overlay.state.connecting" => "config.field.theme.overlay.state.connecting.description",
-        "overlay.state.recording" => "config.field.theme.overlay.state.recording.description",
-        "overlay.state.thinking" => "config.field.theme.overlay.state.thinking.description",
-        "overlay.state.stopping" => "config.field.theme.overlay.state.stopping.description",
-        "overlay.state.error" => "config.field.theme.overlay.state.error.description",
-        "language" => "config.field.language.description",
-        "install_assets" => "config.field.install_assets.description",
-        "local_vad" => "config.field.local_vad.description",
-        "open_timeout_ms" => "config.field.open_timeout_ms.description",
-        "finalize_timeout_ms" => "config.field.finalize_timeout_ms.description",
-        "app_key" => "config.field.app_key.description",
-        "workspace_id" => "config.field.workspace_id.description",
-        "region" => "config.field.region.description",
-        "vocabulary_id" => "config.field.vocabulary_id.description",
-        "language_hints" => "config.field.language_hints.description",
-        "semantic_punctuation_enabled" => "config.field.semantic_punctuation_enabled.description",
-        "max_sentence_silence" => "config.field.max_sentence_silence.description",
-        "multi_threshold_mode_enabled" => "config.field.multi_threshold_mode_enabled.description",
-        "heartbeat" => "config.field.heartbeat.description",
-        "speech_noise_threshold" => "config.field.speech_noise_threshold.description",
-        "access_key" => "config.field.access_key.description",
-        "app_id" => "config.field.app_id.description",
-        "secret_id" => "config.field.secret_id.description",
-        "secret_key" => "config.field.secret_key.description",
-        "engine_model_type" => "config.field.engine_model_type.description",
-        "need_vad" => "config.field.need_vad.description",
-        "filter_dirty" => "config.field.filter_dirty.description",
-        "filter_modal" => "config.field.filter_modal.description",
-        "filter_punc" => "config.field.filter_punc.description",
-        "convert_num_mode" => "config.field.convert_num_mode.description",
-        "vad_silence_time" => "config.field.vad_silence_time.description",
-        "max_speak_time" => "config.field.max_speak_time.description",
-        "noise_threshold" => "config.field.noise_threshold.description",
-        "hotword_weight" => "config.field.hotword_weight.description",
-        "hotword_id" => "config.field.hotword_id.description",
-        "customization_id" => "config.field.customization_id.description",
-        "replace_text_id" => "config.field.replace_text_id.description",
-        "sentence_strategy" => "config.field.sentence_strategy.description",
-        "resource_id" => "config.field.resource_id.description",
-        "enable_itn" => "config.field.enable_itn.description",
-        "enable_punc" => "config.field.enable_punc.description",
-        "enable_ddc" => "config.field.enable_ddc.description",
-        "stream_mode" => "config.field.stream_mode.description",
-        "ai_vad" => "config.field.ai_vad.description",
-        "name" => "config.field.name.description",
-        "asr" => "config.field.asr.description",
-        "asr.instance" => "config.field.asr.instance.description",
-        "asr.hotwords" => "config.field.asr.hotwords.description",
-        "post.chain" => "config.field.post.chain.description",
-        "post.overrides" => "config.field.post.overrides.description",
-        "type" => "config.field.type.description",
-        "patterns" => "config.field.patterns.description",
-        "format" => "config.field.format.description",
-        "base_url" => "config.field.base_url.description",
-        "api_key" => "config.field.api_key.description",
-        "model" => "config.field.model.description",
-        "system_prompt" => "config.field.system_prompt.description",
-        "prompt" => "config.field.prompt.description",
-        "extra_body" => "config.field.extra_body.description",
-        _ => "config.field.unknown.description",
-    }
+fn asr_spec(kind: AsrKind, options: impl IntoIterator<Item = FieldSpec>) -> ConfigSpec {
+    let (vad, timeout) = match kind {
+        AsrKind::Apple => ("off", "5000"),
+        AsrKind::Aliyun | AsrKind::Doubao | AsrKind::Tencent => ("auto", "12000"),
+    };
+    ConfigSpec::new(format!("asr.{}", kind.as_str()))
+        .field(
+            field!(string, "type")
+                .required()
+                .allowed_values([kind.as_str()]),
+        )
+        .field(field!(string, "name"))
+        .with_fields(options)
+        .field(
+            field!(string, "local_vad")
+                .allowed_values(values(LOCAL_VAD_VALUES))
+                .default(vad),
+        )
+        .field(
+            field!(integer, "open_timeout_ms")
+                .range(1000.0, 120_000.0)
+                .default(timeout),
+        )
+        .field(
+            field!(integer, "finalize_timeout_ms")
+                .range(1000.0, 60_000.0)
+                .default(timeout),
+        )
 }
 
 pub fn main_spec() -> ConfigSpec {
-    ConfigSpec::new("config")
-        .field(field(FieldSpec::table, "hotkey").required())
-        .field(
-            field(FieldSpec::string, "hotkey.trigger")
-                .required()
-                .keycapture(),
-        )
-        .field(
-            field(FieldSpec::string, "hotkey.cancel")
-                .optional()
-                .default("escape")
-                .keycapture(),
-        )
-        .field(
-            field(FieldSpec::string, "hotkey.resume")
-                .optional()
-                .default("shift+right_option:double")
-                .keycapture(),
-        )
-        .field(field(FieldSpec::table, "voice").optional())
-        .field(
-            field(FieldSpec::integer, "voice.stop_delay_ms")
-                .optional()
-                .range(0.0, 5000.0)
-                .default("800"),
-        )
-        .field(
-            field(FieldSpec::string, "voice.record_audio")
-                .optional()
-                .allowed_values(["off", "lossless", "compact"])
-                .default("off"),
-        )
-        .field(
-            field(FieldSpec::bool, "voice.auto_paste")
-                .optional()
-                .default("true"),
-        )
-        .field(field(FieldSpec::table, "voice.preprocess").optional())
-        .field(
-            field(FieldSpec::string, "voice.preprocess.backend")
-                .optional()
-                .allowed_values(["off", "apple", "webrtc"])
-                .default("webrtc"),
-        )
-        .field(field(FieldSpec::table, "voice.vad").optional())
-        .field(
-            field(FieldSpec::string, "voice.vad.backend")
-                .optional()
-                .allowed_values(["off", "silero"])
-                .default("silero"),
-        )
-        .field(
-            field(FieldSpec::float, "voice.vad.threshold")
-                .optional()
-                .range(0.0, 1.0)
-                .default("0.5"),
-        )
-        .field(
-            field(FieldSpec::integer, "voice.vad.pause_silence_ms")
-                .optional()
-                .range(200.0, 10_000.0)
-                .default("1500"),
-        )
-        .field(
-            field(FieldSpec::integer, "voice.vad.pre_roll_ms")
-                .optional()
-                .range(0.0, 2000.0)
-                .default("300"),
-        )
-        .field(
-            field(FieldSpec::integer, "voice.vad.max_overlap_ms")
-                .optional()
-                .range(0.0, 2000.0)
-                .default("200"),
-        )
-        .field(
-            field(FieldSpec::integer, "voice.vad.min_start_voiced_frames")
-                .optional()
-                .range(1.0, 20.0)
-                .default("2"),
-        )
-        .field(field(FieldSpec::table, "dev").optional())
-        .field(
-            field(FieldSpec::bool, "dev.vad_trace")
-                .optional()
-                .default("false"),
-        )
-        .field(
-            field(FieldSpec::bool, "dev.apple_backend_trace")
-                .optional()
-                .default("false"),
-        )
-        .field(field(FieldSpec::table, "post").optional())
-        .field(
-            field(FieldSpec::integer, "post.timeout_ms")
-                .optional()
-                .range(100.0, 60_000.0)
-                .default("30000"),
-        )
-        .field(field(FieldSpec::table, "profile").optional().free_table())
-        .field(field(FieldSpec::table, "ui").optional())
-        .field(
-            field(FieldSpec::string, "ui.language")
-                .optional()
-                .default("auto"),
-        )
-        .field(
-            field(FieldSpec::string, "ui.theme")
-                .optional()
-                .default(crate::config::theme::DEFAULT_THEME_NAME),
-        )
-        .field(
-            field(FieldSpec::string, "ui.theme_tui")
-                .optional()
-                .default(""),
-        )
-        .field(
-            field(FieldSpec::string, "ui.theme_overlay")
-                .optional()
-                .default(""),
-        )
-        .field(field(FieldSpec::table, "overlay").optional())
-        .field(
-            field(FieldSpec::string, "overlay.position")
-                .optional()
-                .allowed_values(["top", "middle", "bottom"])
-                .default("bottom"),
-        )
-        .field(
-            field(FieldSpec::integer, "overlay.width")
-                .optional()
-                .range(480.0, 900.0)
-                .default(crate::config::DEFAULT_OVERLAY_WIDTH_PX.to_string()),
-        )
-        .field(
-            field(FieldSpec::integer, "overlay.max_text_lines")
-                .optional()
-                .min(1.0)
-                .default("5"),
-        )
+    ConfigSpec::new("config").with_fields([
+        field!(table, "hotkey").required(),
+        field!(string, "hotkey.trigger").required().keycapture(),
+        field!(string, "hotkey.cancel")
+            .default("escape")
+            .keycapture(),
+        field!(string, "hotkey.resume")
+            .default("shift+right_option:double")
+            .keycapture(),
+        field!(table, "voice"),
+        field!(integer, "voice.stop_delay_ms")
+            .range(0.0, 5000.0)
+            .default("800"),
+        field!(string, "voice.record_audio")
+            .allowed_values(["off", "lossless", "compact"])
+            .default("off"),
+        field!(bool, "voice.auto_paste").default("true"),
+        field!(table, "voice.preprocess"),
+        field!(string, "voice.preprocess.backend")
+            .allowed_values(["off", "apple", "webrtc"])
+            .default("webrtc"),
+        field!(table, "voice.vad"),
+        field!(string, "voice.vad.backend")
+            .allowed_values(["off", "silero"])
+            .default("silero"),
+        field!(float, "voice.vad.threshold")
+            .range(0.0, 1.0)
+            .default("0.5"),
+        field!(integer, "voice.vad.pause_silence_ms")
+            .range(200.0, 10_000.0)
+            .default("1500"),
+        field!(integer, "voice.vad.pre_roll_ms")
+            .range(0.0, 2000.0)
+            .default("300"),
+        field!(integer, "voice.vad.max_overlap_ms")
+            .range(0.0, 2000.0)
+            .default("200"),
+        field!(integer, "voice.vad.min_start_voiced_frames")
+            .range(1.0, 20.0)
+            .default("2"),
+        field!(table, "dev"),
+        field!(bool, "dev.vad_trace").default("false"),
+        field!(bool, "dev.apple_backend_trace").default("false"),
+        field!(table, "post"),
+        field!(integer, "post.timeout_ms")
+            .range(100.0, 60_000.0)
+            .default("30000"),
+        field!(table, "profile").free_table(),
+        field!(table, "ui"),
+        field!(string, "ui.language").default("auto"),
+        field!(string, "ui.theme").default(crate::config::theme::DEFAULT_THEME_NAME),
+        field!(string, "ui.theme_tui").default(""),
+        field!(string, "ui.theme_overlay").default(""),
+        field!(table, "overlay"),
+        field!(string, "overlay.position")
+            .allowed_values(["top", "middle", "bottom"])
+            .default("bottom"),
+        field!(integer, "overlay.width")
+            .range(480.0, 900.0)
+            .default(crate::config::DEFAULT_OVERLAY_WIDTH_PX.to_string()),
+        field!(integer, "overlay.max_text_lines")
+            .min(1.0)
+            .default("5"),
+    ])
 }
 
 pub fn asr_apple_spec() -> ConfigSpec {
-    ConfigSpec::new("asr.apple")
-        .field(
-            field(FieldSpec::string, "type")
-                .required()
-                .allowed_values(["apple"]),
-        )
-        .field(field(FieldSpec::string, "name").optional())
-        .field(
-            field(FieldSpec::string, "language")
-                .optional()
-                .allowed_values(values(APPLE_LANGUAGE_VALUES)),
-        )
-        .field(
-            field(FieldSpec::bool, "install_assets")
-                .optional()
-                .default("true"),
-        )
-        .field(
-            field(FieldSpec::string, "local_vad")
-                .optional()
-                .allowed_values(values(LOCAL_VAD_VALUES))
-                .default("off"),
-        )
-        .field(
-            field(FieldSpec::integer, "open_timeout_ms")
-                .optional()
-                .range(1000.0, 120_000.0)
-                .default("5000"),
-        )
-        .field(
-            field(FieldSpec::integer, "finalize_timeout_ms")
-                .optional()
-                .range(1000.0, 60_000.0)
-                .default("5000"),
-        )
+    asr_spec(
+        AsrKind::Apple,
+        [
+            field!(string, "language").allowed_values(values(APPLE_LANGUAGE_VALUES)),
+            field!(bool, "install_assets").default("true"),
+        ],
+    )
 }
 
 pub fn asr_doubao_spec() -> ConfigSpec {
-    ConfigSpec::new("asr.doubao")
-        .field(
-            field(FieldSpec::string, "type")
-                .required()
-                .allowed_values(["doubao"]),
-        )
-        .field(field(FieldSpec::string, "name").optional())
-        .field(field(FieldSpec::string, "app_key").required().secret())
-        .field(field(FieldSpec::string, "access_key").required().secret())
-        // 保持 String（非闭合 Enum）：curated 两个 .duration id 走 field_view 的
-        // EditableSelect 控件，同时允许并发版等其它合法 id 自由填写，零破坏。
-        .field(
-            field(FieldSpec::string, "resource_id")
-                .optional()
-                .default("volc.seedasr.sauc.duration"),
-        )
-        .field(
-            field(FieldSpec::string, "language")
-                .optional()
+    asr_spec(
+        AsrKind::Doubao,
+        [
+            field!(string, "app_key").required().secret(),
+            field!(string, "access_key").required().secret(),
+            // 保持 String（非闭合 Enum）：curated 两个 .duration id 走 field_view 的
+            // EditableSelect 控件，同时允许并发版等其它合法 id 自由填写，零破坏。
+            field!(string, "resource_id").default("volc.seedasr.sauc.duration"),
+            field!(string, "language")
                 .allowed_values(values(DOUBAO_LANGUAGE_VALUES))
                 .default("auto"),
-        )
-        .field(
-            field(FieldSpec::bool, "enable_itn")
-                .optional()
-                .default("true"),
-        )
-        .field(
-            field(FieldSpec::bool, "enable_punc")
-                .optional()
-                .default("true"),
-        )
-        .field(
-            field(FieldSpec::bool, "enable_ddc")
-                .optional()
-                .default("true"),
-        )
-        .field(
-            field(FieldSpec::integer, "stream_mode")
-                .optional()
-                .range(0.0, 2.0)
-                .default("2"),
-        )
-        .field(field(FieldSpec::bool, "ai_vad").optional().default("false"))
-        .field(
-            field(FieldSpec::string, "local_vad")
-                .optional()
-                .allowed_values(values(LOCAL_VAD_VALUES))
-                .default("auto"),
-        )
-        .field(
-            field(FieldSpec::integer, "open_timeout_ms")
-                .optional()
-                .range(1000.0, 120_000.0)
-                .default("12000"),
-        )
-        .field(
-            field(FieldSpec::integer, "finalize_timeout_ms")
-                .optional()
-                .range(1000.0, 60_000.0)
-                .default("12000"),
-        )
+            field!(bool, "enable_itn").default("true"),
+            field!(bool, "enable_punc").default("true"),
+            field!(bool, "enable_ddc").default("true"),
+            field!(integer, "stream_mode").range(0.0, 2.0).default("2"),
+            field!(bool, "ai_vad").default("false"),
+        ],
+    )
 }
 
 pub fn asr_aliyun_spec() -> ConfigSpec {
-    ConfigSpec::new("asr.aliyun")
-        // 基础：先让用户完成鉴权和选模。
-        .field(
-            field(FieldSpec::string, "type")
-                .required()
-                .allowed_values(["aliyun"]),
-        )
-        .field(field(FieldSpec::string, "name").optional())
-        .field(
-            FieldSpec::string("api_key")
-                .required()
-                .secret()
-                .description_key("config.field.aliyun.api_key.description"),
-        )
-        .field(field(FieldSpec::string, "workspace_id").required())
-        .field(
-            field(FieldSpec::string, "region")
-                .optional()
+    asr_spec(
+        AsrKind::Aliyun,
+        [
+            // 基础：先让用户完成鉴权和选模。
+            field!(string, "api_key", "aliyun.").required().secret(),
+            field!(string, "workspace_id").required(),
+            field!(string, "region")
                 .allowed_values(["beijing", "singapore"])
                 .default("beijing"),
-        )
-        .field(
-            FieldSpec::string("model")
-                .optional()
-                .default("fun-asr-realtime")
-                .description_key("config.field.aliyun.model.description"),
-        )
-        // 识别效果：语言和领域词。
-        .field(
-            field(FieldSpec::array, "language_hints")
-                .optional()
-                .default("zh"),
-        )
-        .field(field(FieldSpec::string, "vocabulary_id").optional())
-        // 断句：交互场景默认采用低延迟 VAD 分句。
-        .field(
-            field(FieldSpec::bool, "semantic_punctuation_enabled")
-                .optional()
-                .default("false"),
-        )
-        .field(
-            field(FieldSpec::integer, "max_sentence_silence")
-                .optional()
+            field!(string, "model", "aliyun.").default("fun-asr-realtime"),
+            // 识别效果：语言和领域词。
+            field!(array, "language_hints").default("zh"),
+            field!(string, "vocabulary_id"),
+            // 断句：交互场景默认采用低延迟 VAD 分句。
+            field!(bool, "semantic_punctuation_enabled").default("false"),
+            field!(integer, "max_sentence_silence")
                 .range(200.0, 6000.0)
                 .default("1300"),
-        )
-        .field(
-            field(FieldSpec::bool, "multi_threshold_mode_enabled")
-                .optional()
-                .default("false"),
-        )
-        // 连接稳定性。
-        .field(
-            field(FieldSpec::bool, "heartbeat")
-                .optional()
-                .default("true"),
-        )
-        // 模型专属高级参数（Fun-ASR 噪声阈值；官方无默认，未设则不发送）。
-        .field(
-            field(FieldSpec::float, "speech_noise_threshold")
-                .optional()
-                .range(-1.0, 1.0),
-        )
-        // shuohua runtime 选项，不属于阿里云协议；固定排在末尾。
-        .field(
-            field(FieldSpec::string, "local_vad")
-                .optional()
-                .allowed_values(values(LOCAL_VAD_VALUES))
-                .default("auto"),
-        )
-        .field(
-            field(FieldSpec::integer, "open_timeout_ms")
-                .optional()
-                .range(1000.0, 120_000.0)
-                .default("12000"),
-        )
-        .field(
-            field(FieldSpec::integer, "finalize_timeout_ms")
-                .optional()
-                .range(1000.0, 60_000.0)
-                .default("12000"),
-        )
+            field!(bool, "multi_threshold_mode_enabled").default("false"),
+            // 连接稳定性。
+            field!(bool, "heartbeat").default("true"),
+            // 模型专属高级参数（Fun-ASR 噪声阈值；官方无默认，未设则不发送）。
+            field!(float, "speech_noise_threshold").range(-1.0, 1.0),
+        ],
+    )
 }
 
 pub fn asr_tencent_spec() -> ConfigSpec {
-    ConfigSpec::new("asr.tencent")
-        .field(
-            field(FieldSpec::string, "type")
-                .required()
-                .allowed_values(["tencent"]),
-        )
-        .field(field(FieldSpec::string, "name").optional())
-        .field(field(FieldSpec::string, "app_id").required())
-        .field(field(FieldSpec::string, "secret_id").required().secret())
-        .field(field(FieldSpec::string, "secret_key").required().secret())
-        .field(
-            field(FieldSpec::string, "engine_model_type")
-                .optional()
+    asr_spec(
+        AsrKind::Tencent,
+        [
+            field!(string, "app_id").required(),
+            field!(string, "secret_id").required().secret(),
+            field!(string, "secret_key").required().secret(),
+            field!(string, "engine_model_type")
                 .allowed_values(values(TENCENT_ENGINE_MODEL_TYPE_VALUES))
                 .default("16k_zh"),
-        )
-        .field(
-            field(FieldSpec::integer, "convert_num_mode")
-                .optional()
+            field!(integer, "convert_num_mode")
                 .range(0.0, 3.0)
                 .default("1"),
-        )
-        .field(
-            field(FieldSpec::integer, "filter_modal")
-                .optional()
-                .range(0.0, 2.0)
-                .default("1"),
-        )
-        .field(
-            field(FieldSpec::bool, "filter_punc")
-                .optional()
-                .default("false"),
-        )
-        .field(
-            field(FieldSpec::integer, "filter_dirty")
-                .optional()
-                .range(0.0, 2.0)
-                .default("0"),
-        )
-        .field(
-            field(FieldSpec::bool, "need_vad")
-                .optional()
-                .default("false"),
-        )
-        .field(
-            field(FieldSpec::integer, "vad_silence_time")
-                .optional()
+            field!(integer, "filter_modal").range(0.0, 2.0).default("1"),
+            field!(bool, "filter_punc").default("false"),
+            field!(integer, "filter_dirty").range(0.0, 2.0).default("0"),
+            field!(bool, "need_vad").default("false"),
+            field!(integer, "vad_silence_time")
                 .range(500.0, 2000.0)
                 .default("1000"),
-        )
-        .field(
-            field(FieldSpec::integer, "max_speak_time")
-                .optional()
+            field!(integer, "max_speak_time")
                 .range(5000.0, 90_000.0)
                 .default("60000"),
-        )
-        .field(
-            field(FieldSpec::integer, "sentence_strategy")
-                .optional()
+            field!(integer, "sentence_strategy")
                 .range(0.0, 1.0)
                 .default("0"),
-        )
-        .field(
-            field(FieldSpec::float, "noise_threshold")
-                .optional()
+            field!(float, "noise_threshold")
                 .range(-2.0, 2.0)
                 .default("0"),
-        )
-        .field(
-            field(FieldSpec::integer, "hotword_weight")
-                .optional()
+            field!(integer, "hotword_weight")
                 .range(1.0, 100.0)
                 .default("10"),
-        )
-        .field(field(FieldSpec::string, "hotword_id").optional())
-        .field(field(FieldSpec::string, "customization_id").optional())
-        .field(field(FieldSpec::string, "replace_text_id").optional())
-        .field(
-            field(FieldSpec::string, "local_vad")
-                .optional()
-                .allowed_values(values(LOCAL_VAD_VALUES))
-                .default("auto"),
-        )
-        .field(
-            field(FieldSpec::integer, "open_timeout_ms")
-                .optional()
-                .range(1000.0, 120_000.0)
-                .default("12000"),
-        )
-        .field(
-            field(FieldSpec::integer, "finalize_timeout_ms")
-                .optional()
-                .range(1000.0, 60_000.0)
-                .default("12000"),
-        )
+            field!(string, "hotword_id"),
+            field!(string, "customization_id"),
+            field!(string, "replace_text_id"),
+        ],
+    )
 }
 
 pub fn profile_spec() -> ConfigSpec {
-    ConfigSpec::new("profile")
-        .field(field(FieldSpec::string, "name").optional())
-        .field(field(FieldSpec::table, "asr").required().free_table())
-        .field(field(FieldSpec::string, "asr.instance").required())
-        .field(field(FieldSpec::array, "asr.hotwords").optional())
-        .field(field(FieldSpec::table, "post").optional())
-        .field(field(FieldSpec::array, "post.chain").optional())
-        .field(
-            field(FieldSpec::table, "post.overrides")
-                .optional()
-                .free_table(),
-        )
+    ConfigSpec::new("profile").with_fields([
+        field!(string, "name"),
+        field!(table, "asr").required().free_table(),
+        field!(string, "asr.instance").required(),
+        field!(array, "asr.hotwords"),
+        field!(table, "post"),
+        field!(array, "post.chain"),
+        field!(table, "post.overrides").free_table(),
+    ])
 }
 
 pub fn post_rule_spec() -> ConfigSpec {
-    ConfigSpec::new("post.rule")
-        .field(field(FieldSpec::string, "name").optional())
-        .field(
-            field(FieldSpec::string, "type")
-                .required()
-                .allowed_values(["rule"]),
-        )
-        .field(field(FieldSpec::array, "patterns").required())
+    ConfigSpec::new("post.rule").with_fields([
+        field!(string, "name"),
+        field!(string, "type").required().allowed_values(["rule"]),
+        field!(array, "patterns").required(),
+    ])
 }
 
 pub fn post_llm_spec() -> ConfigSpec {
-    ConfigSpec::new("post.llm")
-        .field(
-            field(FieldSpec::string, "type")
-                .required()
-                .allowed_values(["llm"]),
-        )
-        .field(
-            field(FieldSpec::string, "format")
-                .default("openai")
-                .allowed_values(["openai", "anthropic"]),
-        )
-        .field(field(FieldSpec::string, "name").optional())
-        .field(field(FieldSpec::string, "base_url").required())
-        .field(field(FieldSpec::string, "api_key").required().secret())
-        .field(field(FieldSpec::string, "model").required())
-        .field(
-            field(FieldSpec::string, "system_prompt")
-                .optional()
-                .multiline(),
-        )
-        .field(field(FieldSpec::string, "prompt").required().multiline())
-        .field(
-            field(FieldSpec::table, "extra_body")
-                .optional()
-                .free_table(),
-        )
+    ConfigSpec::new("post.llm").with_fields([
+        field!(string, "type").required().allowed_values(["llm"]),
+        field!(string, "format")
+            .default("openai")
+            .allowed_values(["openai", "anthropic"]),
+        field!(string, "name"),
+        field!(string, "base_url").required(),
+        field!(string, "api_key").required().secret(),
+        field!(string, "model").required(),
+        field!(string, "system_prompt").multiline(),
+        field!(string, "prompt").required().multiline(),
+        field!(table, "extra_body").free_table(),
+    ])
 }
 
 pub fn theme_spec() -> ConfigSpec {
-    ConfigSpec::new("theme")
-        .field(field(FieldSpec::string, "name").optional())
-        .field(field(FieldSpec::table, "palette").optional().free_table())
-        .field(field(FieldSpec::table, "tui").optional())
-        .field(field(FieldSpec::color, "tui.foreground").optional())
-        .field(field(FieldSpec::color, "tui.muted").optional())
-        .field(field(FieldSpec::color, "tui.accent").optional())
-        .field(field(FieldSpec::color, "tui.success").optional())
-        .field(field(FieldSpec::color, "tui.warning").optional())
-        .field(field(FieldSpec::color, "tui.error").optional())
-        .field(field(FieldSpec::color, "tui.info").optional())
-        .field(field(FieldSpec::color, "tui.highlight").optional())
-        .field(field(FieldSpec::color, "tui.border").optional())
-        .field(field(FieldSpec::color, "tui.border_focus").optional())
-        .field(field(FieldSpec::color, "tui.segment").optional())
-        .field(field(FieldSpec::table, "overlay").optional())
-        .field(field(FieldSpec::table, "overlay.macos").optional())
-        .field(field(FieldSpec::integer, "overlay.macos.glass_variant").optional())
-        .field(
-            field(FieldSpec::string, "overlay.macos.glass_style")
-                .optional()
-                .allowed_values(["clear", "blur"]),
-        )
-        .field(field(FieldSpec::integer, "overlay.macos.subdued").optional())
-        .field(field(FieldSpec::integer, "overlay.macos.background_blur_radius").optional())
-        .field(field(FieldSpec::table, "overlay.surface").optional())
-        .field(field(FieldSpec::color, "overlay.surface.background").optional())
-        .field(
-            field(FieldSpec::float, "overlay.surface.background_alpha")
-                .optional()
-                .range(0.0, 1.0),
-        )
-        .field(
-            field(FieldSpec::float, "overlay.surface.corner_radius")
-                .optional()
-                .range(0.0, 40.0),
-        )
-        .field(field(FieldSpec::table, "overlay.text").optional())
-        .field(field(FieldSpec::color, "overlay.text.primary").optional())
-        .field(field(FieldSpec::color, "overlay.text.secondary").optional())
-        .field(field(FieldSpec::color, "overlay.text.tertiary").optional())
-        .field(field(FieldSpec::color, "overlay.text.segment").optional())
-        .field(field(FieldSpec::color, "overlay.text.notice").optional())
-        .field(field(FieldSpec::color, "overlay.text.error").optional())
-        .field(field(FieldSpec::table, "overlay.state").optional())
-        .field(field(FieldSpec::color, "overlay.state.idle").optional())
-        .field(field(FieldSpec::color, "overlay.state.connecting").optional())
-        .field(field(FieldSpec::color, "overlay.state.recording").optional())
-        .field(field(FieldSpec::color, "overlay.state.thinking").optional())
-        .field(field(FieldSpec::color, "overlay.state.stopping").optional())
-        .field(field(FieldSpec::color, "overlay.state.error").optional())
+    // tui.* 沿用原来的通用说明，避免误用根级颜色字段的 key。
+    const TUI_DESCRIPTION: &str = "config.field.unknown.description";
+    ConfigSpec::new("theme").with_fields([
+        field!(string, "name"),
+        field!(table, "palette", "theme.").free_table(),
+        FieldSpec::table("tui").description_key(TUI_DESCRIPTION),
+        FieldSpec::color("tui.foreground").description_key(TUI_DESCRIPTION),
+        FieldSpec::color("tui.muted").description_key(TUI_DESCRIPTION),
+        FieldSpec::color("tui.accent").description_key(TUI_DESCRIPTION),
+        FieldSpec::color("tui.success").description_key(TUI_DESCRIPTION),
+        FieldSpec::color("tui.warning").description_key(TUI_DESCRIPTION),
+        FieldSpec::color("tui.error").description_key(TUI_DESCRIPTION),
+        FieldSpec::color("tui.info").description_key(TUI_DESCRIPTION),
+        FieldSpec::color("tui.highlight").description_key(TUI_DESCRIPTION),
+        FieldSpec::color("tui.border").description_key(TUI_DESCRIPTION),
+        FieldSpec::color("tui.border_focus").description_key(TUI_DESCRIPTION),
+        FieldSpec::color("tui.segment").description_key(TUI_DESCRIPTION),
+        field!(table, "overlay"),
+        field!(table, "overlay.macos", "theme."),
+        field!(integer, "overlay.macos.glass_variant", "theme."),
+        field!(string, "overlay.macos.glass_style", "theme.").allowed_values(["clear", "blur"]),
+        field!(integer, "overlay.macos.subdued", "theme."),
+        field!(integer, "overlay.macos.background_blur_radius", "theme."),
+        field!(table, "overlay.surface", "theme."),
+        field!(color, "overlay.surface.background", "theme."),
+        field!(float, "overlay.surface.background_alpha", "theme.").range(0.0, 1.0),
+        field!(float, "overlay.surface.corner_radius", "theme.").range(0.0, 40.0),
+        field!(table, "overlay.text", "theme."),
+        field!(color, "overlay.text.primary", "theme."),
+        field!(color, "overlay.text.secondary", "theme."),
+        field!(color, "overlay.text.tertiary", "theme."),
+        field!(color, "overlay.text.segment", "theme."),
+        field!(color, "overlay.text.notice", "theme."),
+        field!(color, "overlay.text.error", "theme."),
+        field!(table, "overlay.state", "theme."),
+        field!(color, "overlay.state.idle", "theme."),
+        field!(color, "overlay.state.connecting", "theme."),
+        field!(color, "overlay.state.recording", "theme."),
+        field!(color, "overlay.state.thinking", "theme."),
+        field!(color, "overlay.state.stopping", "theme."),
+        field!(color, "overlay.state.error", "theme."),
+    ])
 }
 
 #[cfg(test)]
@@ -1300,5 +905,17 @@ mod tests {
             "rule spec should not have api_key"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_theme_glass_fields_belong_under_macos(radius in 0u8..100, clear in proptest::bool::ANY) {
+            let style = if clear { "clear" } else { "blur" };
+            let current = format!("[overlay.macos]\nglass_style = '{style}'\nbackground_blur_radius = {radius}");
+            let legacy = format!("[overlay.glass]\nstyle = '{style}'\nbackground_blur_radius = {radius}");
+            let validate = |body: &str| crate::config::spec::validate_value(&theme_spec(), &toml::from_str(body).unwrap());
+            assert!(validate(&current).is_empty());
+            assert!(!validate(&legacy).is_empty());
+        }
     }
 }

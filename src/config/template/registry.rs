@@ -260,104 +260,38 @@ const ASR_TENCENT_VALUES: &[(&str, TemplateValue)] = &[
     ("finalize_timeout_ms", TemplateValue::Integer(12_000)),
 ];
 
-const DEFAULT_PROFILE_VALUES: &[(&str, TemplateValue)] = &[
-    ("name", TemplateValue::String("default")),
-    (
-        "asr",
-        TemplateValue::Table(&[
-            ("instance", TemplateValue::String("doubao")),
-            ("hotwords", TemplateValue::StringArray(&[])),
-        ]),
-    ),
-    (
-        "post",
-        TemplateValue::Table(&[(
-            "chain",
-            TemplateValue::StringArray(&["zh_filter", "deepseek"]),
-        )]),
-    ),
-    (
-        "post.overrides",
-        TemplateValue::Table(&[(
-            "deepseek",
-            TemplateValue::Table(&[
-                ("model", TemplateValue::String("deepseek-v4-flash")),
-                (
-                    "system_prompt",
-                    TemplateValue::MultilineString(DEFAULT_SYSTEM_PROMPT),
-                ),
-                (
-                    "prompt",
-                    TemplateValue::MultilineString(DEFAULT_USER_PROMPT),
-                ),
-            ]),
-        )]),
-    ),
-];
-
-const CHAT_PROFILE_VALUES: &[(&str, TemplateValue)] = &[
-    ("name", TemplateValue::String("chat")),
-    (
-        "asr",
-        TemplateValue::Table(&[
-            ("instance", TemplateValue::String("doubao")),
-            ("hotwords", TemplateValue::StringArray(&[])),
-        ]),
-    ),
-    (
-        "post",
-        TemplateValue::Table(&[(
-            "chain",
-            TemplateValue::StringArray(&["zh_filter", "deepseek"]),
-        )]),
-    ),
-    (
-        "post.overrides",
-        TemplateValue::Table(&[(
-            "deepseek",
-            TemplateValue::Table(&[
-                ("model", TemplateValue::String("deepseek-v4-flash")),
-                (
-                    "system_prompt",
-                    TemplateValue::MultilineString(CHAT_SYSTEM_PROMPT),
-                ),
-                ("prompt", TemplateValue::MultilineString(CHAT_USER_PROMPT)),
-            ]),
-        )]),
-    ),
-];
-
-const AGENT_PROFILE_VALUES: &[(&str, TemplateValue)] = &[
-    ("name", TemplateValue::String("agent")),
-    (
-        "asr",
-        TemplateValue::Table(&[
-            ("instance", TemplateValue::String("doubao")),
-            ("hotwords", TemplateValue::StringArray(&[])),
-        ]),
-    ),
-    (
-        "post",
-        TemplateValue::Table(&[(
-            "chain",
-            TemplateValue::StringArray(&["zh_filter", "deepseek"]),
-        )]),
-    ),
-    (
-        "post.overrides",
-        TemplateValue::Table(&[(
-            "deepseek",
-            TemplateValue::Table(&[
-                ("model", TemplateValue::String("deepseek-v4-flash")),
-                (
-                    "system_prompt",
-                    TemplateValue::MultilineString(AGENT_SYSTEM_PROMPT),
-                ),
-                ("prompt", TemplateValue::MultilineString(AGENT_USER_PROMPT)),
-            ]),
-        )]),
-    ),
-];
+macro_rules! profile_values {
+    ($name:literal, $system:expr, $user:expr) => {
+        &[
+            ("name", TemplateValue::String($name)),
+            (
+                "asr",
+                TemplateValue::Table(&[
+                    ("instance", TemplateValue::String("doubao")),
+                    ("hotwords", TemplateValue::StringArray(&[])),
+                ]),
+            ),
+            (
+                "post",
+                TemplateValue::Table(&[(
+                    "chain",
+                    TemplateValue::StringArray(&["zh_filter", "deepseek"]),
+                )]),
+            ),
+            (
+                "post.overrides",
+                TemplateValue::Table(&[(
+                    "deepseek",
+                    TemplateValue::Table(&[
+                        ("model", TemplateValue::String("deepseek-v4-flash")),
+                        ("system_prompt", TemplateValue::MultilineString($system)),
+                        ("prompt", TemplateValue::MultilineString($user)),
+                    ]),
+                )]),
+            ),
+        ]
+    };
+}
 
 const DEFAULT_SYSTEM_PROMPT: &str = r#"你是 ASR 文本整理器。把语音识别文本整理成适合普通文本框、搜索框、提醒事项或网页对话框输入的最终文本。
 
@@ -580,7 +514,7 @@ const TEMPLATES: &[Template] = &[
         title: "Default profile",
         description: "Default profile using Doubao ASR and DeepSeek post-processing.",
         schema: SchemaId::Profile,
-        values: DEFAULT_PROFILE_VALUES,
+        values: profile_values!("default", DEFAULT_SYSTEM_PROMPT, DEFAULT_USER_PROMPT),
     },
     Template {
         id: "profile/chat",
@@ -589,7 +523,7 @@ const TEMPLATES: &[Template] = &[
         title: "Chat profile",
         description: "Chat app profile using Doubao ASR and a chat-focused DeepSeek prompt.",
         schema: SchemaId::Profile,
-        values: CHAT_PROFILE_VALUES,
+        values: profile_values!("chat", CHAT_SYSTEM_PROMPT, CHAT_USER_PROMPT),
     },
     Template {
         id: "profile/agent",
@@ -599,7 +533,7 @@ const TEMPLATES: &[Template] = &[
         description:
             "Terminal, IDE, and coding-agent profile using a task-focused DeepSeek prompt.",
         schema: SchemaId::Profile,
-        values: AGENT_PROFILE_VALUES,
+        values: profile_values!("agent", AGENT_SYSTEM_PROMPT, AGENT_USER_PROMPT),
     },
     Template {
         id: "post/zh_filter",

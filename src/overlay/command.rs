@@ -255,6 +255,34 @@ impl OverlayMailbox {
             } => self.latest_partial = Some(cmd),
             OverlayCmd::SetLevel { .. } => self.latest_level = Some(cmd),
             _ => {
+                // 结构命令总先出队。清掉被本命令取代的旧值，后续新值仍可正常合并。
+                match &cmd {
+                    OverlayCmd::SetState {
+                        state: OverlayState::Connecting,
+                    }
+                    | OverlayCmd::Hide
+                    | OverlayCmd::Dismiss => {
+                        self.latest_partial = None;
+                        self.latest_stats = None;
+                        self.latest_level = None;
+                    }
+                    OverlayCmd::SetText {
+                        kind: TextKind::Final,
+                        ..
+                    } => {
+                        self.latest_partial = None;
+                        self.latest_stats = None;
+                    }
+                    OverlayCmd::AppendSegment { .. }
+                    | OverlayCmd::ReplaceRecentSegments { .. }
+                    | OverlayCmd::SetText {
+                        kind: TextKind::Error,
+                        ..
+                    } => {
+                        self.latest_partial = None;
+                    }
+                    _ => {}
+                }
                 if self.queue.len() >= QUEUE_CAPACITY {
                     let _ = self.queue.pop_front();
                     tracing::warn!(
@@ -319,6 +347,66 @@ mod tests {
             rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn a_pending_partial_cannot_follow_the_segment_that_superseded_it() {
+        for commit in [
+            OverlayCmd::AppendSegment {
+                text: "confirmed".into(),
+            },
+            OverlayCmd::ReplaceRecentSegments {
+                segments: 1,
+                text: "corrected".into(),
+            },
+            OverlayCmd::SetText {
+                text: "final".into(),
+                kind: TextKind::Final,
+            },
+            OverlayCmd::SetText {
+                text: "error".into(),
+                kind: TextKind::Error,
+            },
+        ] {
+            let (tx, mut rx) = OverlayHandle::channel();
+            tx.send(OverlayCmd::SetText {
+                text: "old".into(),
+                kind: TextKind::Partial,
+            });
+            tx.send(commit);
+            rx.try_recv().unwrap();
+            assert!(rx.try_recv().is_err());
+            tx.send(OverlayCmd::SetText {
+                text: "new".into(),
+                kind: TextKind::Partial,
+            });
+            assert!(matches!(rx.try_recv(), Ok(OverlayCmd::SetText { text, .. }) if text == "new"));
+        }
+    }
+
+    #[test]
+    fn queued_transients_do_not_leak_across_recording_boundaries() {
+        for boundary in [
+            OverlayCmd::Dismiss,
+            OverlayCmd::Hide,
+            OverlayCmd::SetState {
+                state: OverlayState::Connecting,
+            },
+        ] {
+            let (tx, mut rx) = OverlayHandle::channel();
+            tx.send(OverlayCmd::SetText {
+                text: "old".into(),
+                kind: TextKind::Partial,
+            });
+            tx.send(OverlayCmd::SetStats {
+                dur_ms: 400,
+                words: 9,
+            });
+            tx.send(OverlayCmd::SetLevel { rms: 0.9 });
+            tx.send(boundary);
+            rx.try_recv().unwrap();
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]
@@ -419,5 +507,38 @@ mod tests {
                 profile: "coding".to_string(),
             }
         );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_partial_bursts_leave_only_the_latest_revision(
+            revisions in proptest::collection::vec("[a-z一二三]{1,8}", 2..40),
+        ) {
+            let (handle, mut rx) = OverlayHandle::channel();
+            for text in &revisions {
+                handle.send(OverlayCmd::SetText { kind: TextKind::Partial, text: text.clone() });
+            }
+            assert!(matches!(rx.try_recv().unwrap(),
+                OverlayCmd::SetText { kind: TextKind::Partial, text } if &text == revisions.last().unwrap()));
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[test]
+        fn prop_state_changes_precede_coalesced_stats(
+            states in proptest::collection::vec(proptest::sample::select(vec![
+                OverlayState::Connecting, OverlayState::Recording, OverlayState::Stopping,
+            ]), 1..20),
+        ) {
+            let (handle, mut rx) = OverlayHandle::channel();
+            for (i, &state) in states.iter().enumerate() {
+                handle.send(OverlayCmd::SetState { state });
+                handle.send(OverlayCmd::SetStats { dur_ms: i as u64, words: i as u32 });
+            }
+            for &expected in &states {
+                assert!(matches!(rx.try_recv().unwrap(), OverlayCmd::SetState { state } if state == expected));
+            }
+            assert!(matches!(rx.try_recv().unwrap(),
+                OverlayCmd::SetStats { words, .. } if words as usize == states.len() - 1));
+        }
     }
 }

@@ -1,9 +1,9 @@
 use serde::Deserialize;
 use toml::value::Table;
 
+use super::instance::AsrKind;
+pub(crate) use super::{default_finalize_timeout_ms, default_open_timeout_ms};
 use crate::config::asr::LocalVadMode;
-use crate::config::schema::{self, SchemaId};
-use crate::config::spec::validate_value;
 
 fn default_filter_modal() -> u8 {
     1
@@ -45,7 +45,7 @@ pub struct TencentConfig {
     pub replace_text_id: String,
     #[serde(default)]
     pub sentence_strategy: u8,
-    #[serde(default = "default_local_vad")]
+    #[serde(default = "super::default_cloud_vad")]
     pub local_vad: LocalVadMode,
     #[serde(default = "default_open_timeout_ms")]
     pub open_timeout_ms: u64,
@@ -73,48 +73,11 @@ pub(crate) fn default_hotword_weight() -> u8 {
     10
 }
 
-pub(crate) fn default_local_vad() -> LocalVadMode {
-    LocalVadMode::Auto
-}
-
-pub(crate) fn default_open_timeout_ms() -> u64 {
-    12_000
-}
-
-pub(crate) fn default_finalize_timeout_ms() -> u64 {
-    12_000
-}
-
 pub(crate) fn load_config_with_overrides_from_path(
     path: &std::path::Path,
     overrides: Option<&Table>,
 ) -> anyhow::Result<TencentConfig> {
-    let body = std::fs::read_to_string(path).map_err(|e| {
-        anyhow::anyhow!(
-            "tencent config not found at {}: {e}\n\
-             hint: create {} and fill in app_id/secret_id/secret_key",
-            path.display(),
-            path.display(),
-        )
-    })?;
-    let mut value: toml::Value =
-        toml::from_str(&body).map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
-    if let Some(overrides) = overrides {
-        let table = value.as_table_mut().ok_or_else(|| {
-            anyhow::anyhow!("parse {}: expected top-level TOML table", path.display())
-        })?;
-        for (key, value) in overrides {
-            table.insert(key.clone(), value.clone());
-        }
-    }
-    crate::config::main::reject_schema_diagnostics(validate_value(
-        &schema::spec_for(SchemaId::AsrTencent),
-        &value,
-    ))
-    .map_err(|e| anyhow::anyhow!("validate {}: {e}", path.display()))?;
-    let mut cfg: TencentConfig = value
-        .try_into()
-        .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
+    let mut cfg: TencentConfig = super::load_config(AsrKind::Tencent, path, overrides)?;
     cfg.app_id = cfg.app_id.trim().to_string();
     cfg.secret_id = cfg.secret_id.trim().to_string();
     cfg.secret_key = cfg.secret_key.trim().to_string();

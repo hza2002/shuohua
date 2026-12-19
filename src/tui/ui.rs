@@ -1,4 +1,4 @@
-use ratatui::style::Color;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use crate::config::theme::TuiTheme;
@@ -141,6 +141,26 @@ pub fn wrap_styled_lines(lines: &[Line<'static>], width: usize) -> Vec<Line<'sta
         out.push(Line::from(row));
     }
     out
+}
+
+pub(super) fn kv_line(
+    theme: &TuiTheme,
+    label: impl Into<String>,
+    value: impl Into<String>,
+    color: Color,
+) -> Line<'static> {
+    Line::from(vec![
+        label_span(format!("{}: ", label.into()), theme),
+        value_span(value, color),
+    ])
+}
+
+pub(super) fn label_span(text: impl Into<String>, theme: &TuiTheme) -> Span<'static> {
+    value_span(text, muted(theme))
+}
+
+pub(super) fn value_span(text: impl Into<String>, color: Color) -> Span<'static> {
+    Span::styled(text.into(), Style::default().fg(color))
 }
 
 pub fn format_duration(ms: u64) -> String {

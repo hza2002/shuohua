@@ -1,4 +1,4 @@
-//! 正向扫描只供统计和清理预览使用。删除重写必须严格拒绝坏尾行。
+//! 历史记录解码和正向扫描。删除重写必须严格拒绝坏尾行。
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -6,6 +6,12 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use super::HistoryRecord;
+
+pub(super) fn parse_record(bytes: &[u8]) -> Result<HistoryRecord> {
+    // from_slice 可能跳过未知字段中的无效字节。整行必须先通过 UTF-8 校验。
+    let line = std::str::from_utf8(bytes)?;
+    Ok(serde_json::from_str(line)?)
+}
 
 pub(super) fn visit(
     path: &Path,

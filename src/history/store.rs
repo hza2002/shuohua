@@ -91,7 +91,7 @@ fn needs_separator(file: &mut fs::File) -> Result<bool> {
     let mut reader = super::reverse::ReverseLineReader::from_file(file.try_clone()?)?;
     let tail = reader.next_line()?.context("history tail disappeared")?;
     if !tail.bytes.iter().all(u8::is_ascii_whitespace) {
-        serde_json::from_slice::<HistoryRecord>(tail.bytes)
+        super::jsonl::parse_record(tail.bytes)
             .context("cannot append to an incomplete history record")?;
     }
     Ok(tail.is_final_unterminated)
@@ -814,6 +814,22 @@ mod tests {
             assert_eq!(records, [first.clone(), next.clone()]);
         }
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn append_rejects_invalid_utf8_in_ignored_fields_of_the_tail() {
+        let path = std::env::temp_dir().join(format!("history-{}", ulid::Ulid::generate()));
+        let record = sample_record();
+        let mut original = serde_json::to_vec(&record).unwrap();
+        assert_eq!(original.pop(), Some(b'}'));
+        // 未识别的字段也属于同一行，追加不能把损坏的尾行变成中间行。
+        original.extend_from_slice(b",\"future\":\"\xff\"}");
+        fs::write(&path, &original).unwrap();
+        let result = append_record(&path, &record);
+        let after = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(result.is_err());
+        assert_eq!(after, original);
     }
 
     #[test]

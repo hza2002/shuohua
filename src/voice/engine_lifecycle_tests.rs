@@ -987,6 +987,73 @@ async fn vad_pause_provider_done_does_not_double_finalize() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn vad_stop_during_finalize_or_close_enters_stopping_once_without_idle() {
+    use crate::state::{SessionPhase, StateEvent};
+
+    for (during_close, cancel) in [(false, false), (true, false), (true, true)] {
+        let (events, rx) = mpsc::channel(1);
+        let (close_started, closing) = oneshot::channel();
+        let (release, close_release) = oneshot::channel();
+        let sent = SentLog::default();
+        let session = Box::new(DelayedCloseSession {
+            sent: sent.clone(),
+            close_started,
+            close_release,
+        });
+        let provider = Arc::new(ScriptedProvider::new(vec![OpenScript::Ok(rx, session)]));
+        let state = StateStore::new();
+        let (_, mut updates) = state.subscribe_with_snapshot();
+        let mut params = make_params(state, None, true, 500);
+        params.vad.pause_silence_ms = 1;
+        let control = SessionControl::new();
+        let (rec, pcm) = make_recorder();
+        let engine = tokio::spawn(drive_engine_with_vad_frames(
+            provider.clone(),
+            params,
+            control.clone(),
+            rec,
+            RecordingMode::VadPause,
+            VecDeque::from([VadFrame::Speech, VadFrame::Silence]),
+        ));
+        pcm.send(signal_frame(800)).unwrap();
+        wait_until_sent_chunks(&sent, 1).await;
+        pcm.send(silence_frame(512)).unwrap();
+        wait_until_last_sent(&sent).await;
+        drain_state_events(&mut updates);
+
+        if !during_close {
+            control.request_stop();
+        }
+        events.send(AsrEvent::Done).await.unwrap();
+        closing.await.unwrap();
+        if during_close {
+            control.request_stop();
+        }
+        if cancel {
+            control.request_cancel();
+        }
+        release.send(()).unwrap();
+        // 保持 PCM 通道打开，排除 EOF 使录音结束的可能。
+        let outcome = engine.await.unwrap().unwrap();
+        assert_eq!(provider.opens(), 1);
+        assert_eq!(outcome.sessions.len(), 1);
+        assert!(outcome.terminal_error.is_none());
+        assert_eq!(outcome.cancel_requested, cancel);
+        let phases: Vec<_> = std::iter::from_fn(|| updates.try_recv().ok())
+            .filter_map(|event| match event {
+                StateEvent::SessionPhase { phase, .. } => Some(phase),
+                _ => None,
+            })
+            .collect();
+        if cancel {
+            assert!(phases.is_empty());
+        } else {
+            assert_eq!(phases, [SessionPhase::Stopping]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn vad_pause_emits_audio_meter_while_finalize_is_waiting() {
     let (event_tx, event_rx) = mpsc::channel(8);

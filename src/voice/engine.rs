@@ -1612,6 +1612,7 @@ async fn run_with_capture_stream(
                 }
             }
 
+            let already_stopping = stop_requested;
             let mut pending_idle_pcm = Vec::new();
             if !provider_done {
                 observe_session(
@@ -1725,7 +1726,8 @@ async fn run_with_capture_stream(
                 cancel_requested = true;
                 break 'recording;
             }
-            if control.is_stop_requested() {
+            if !already_stopping && (stop_requested || control.is_stop_requested()) {
+                refresh_stop_context(&params, &recording_id, &mut app_context);
                 stop_requested = true;
             }
             if !should_enter_idle(mode, stop_requested, pause_requested) {

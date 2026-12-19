@@ -45,6 +45,7 @@ preset，APM 固定 16k）；不做 AEC，不接 ScreenCaptureKit system audio�
   - **正确性永远来自电平**（`is_stop_requested()` / `is_cancelled()` / `cancelled()` / `stopped()`），`select!` 的 await 只当唤醒。典型：finalize 只观察 cancel，所以进 Idle 前 engine 必须电平复核一次 stop，否则 finalize 窗口内发来的 stop 会被漏掉。运行态仍用显式 bool（`active` / `stop_requested` / `cancel_requested`）推进。别再开第三条信号或回退到一次性边沿。
   - **terminal latch 只适合「单向、一次性、不可回退」的 stop/cancel。** 未来若加 *可回退* 的控制（如 pause/resume、restart session），那是另一种语义，需要另配原语（如 level-read 的 `watch<bool>` 或 `Notify` 对），**不要**硬塞成第三个 `CancellationToken`——token 无法 un-cancel。
 - **provider 主动 Done 用 `provider_done` 标志收口**：provider 自发 `AsrEvent::Done` 后 engine 不再发 `send_pcm(is_last=true)`、不再等第二个 Done，否则 VadPause 会把自发结束误判成 `asr_timeout`。
+- VAD 分段等待 finalize 或 close 时收到 stop，engine 在收口后优先复核 cancel。若正常停止，仍须更新一次前台应用上下文并发布 Stopping，不能再回到 Idle 或重复发送尾帧。
 - **session 收口集中在 `finalize.rs`**：`Final` / `Segment` / `Done` / timeout / cancel 归一成 `FinalizeOutcome`；结果收齐到 `pending_segments` / `session_final_text`，`pending_overlay_segments` 计数避免重复推 overlay。别把收口逻辑散到 engine 主循环里。
 
 ## Continuous vs VadPause

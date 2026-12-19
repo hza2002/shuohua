@@ -27,11 +27,13 @@ pub(super) struct ReverseLineReader {
 
 impl ReverseLineReader {
     pub(super) fn open(path: &Path) -> Result<Self> {
-        let mut file =
+        let file =
             fs::File::open(path).with_context(|| format!("read history {}", path.display()))?;
-        let position = file
-            .seek(SeekFrom::End(0))
-            .with_context(|| format!("seek history {}", path.display()))?;
+        Self::from_file(file).with_context(|| format!("seek history {}", path.display()))
+    }
+
+    pub(super) fn from_file(mut file: fs::File) -> Result<Self> {
+        let position = file.seek(SeekFrom::End(0))?;
         Ok(Self {
             file,
             position,

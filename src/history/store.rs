@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -52,14 +52,49 @@ pub fn append_record(path: &Path, record: &HistoryRecord) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("create history dir {}", parent.display()))?;
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut options = OpenOptions::new();
+    options.read(true).create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options
         .open(path)
         .with_context(|| format!("open history {}", path.display()))?;
+    if needs_separator(&mut file)
+        .with_context(|| format!("check history tail {}", path.display()))?
+    {
+        line.insert(0, b'\n');
+    }
     file.write_all(&line)
         .with_context(|| format!("write history {}", path.display()))?;
     Ok(())
+}
+
+fn needs_separator(file: &mut fs::File) -> Result<bool> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!("history source is not a regular file");
+    }
+    if metadata.len() == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(false);
+    }
+
+    // 只在缺少换行时倒读尾行。让截断的尾行变成中间坏行会导致整月无法读取。
+    let mut reader = super::reverse::ReverseLineReader::from_file(file.try_clone()?)?;
+    let tail = reader.next_line()?.context("history tail disappeared")?;
+    if !tail.bytes.iter().all(u8::is_ascii_whitespace) {
+        serde_json::from_slice::<HistoryRecord>(tail.bytes)
+            .context("cannot append to an incomplete history record")?;
+    }
+    Ok(tail.is_final_unterminated)
 }
 
 pub(crate) fn delete_record_in_dir(
@@ -754,6 +789,60 @@ mod tests {
                 Err(_) => Vec::new(),
             }
         }
+    }
+
+    #[test]
+    fn append_separates_valid_unterminated_tail_from_next_record() {
+        let path = std::env::temp_dir().join(format!("history-{}", ulid::Ulid::generate()));
+        let mut first = sample_record();
+        first.text = "测试🦀".repeat(4000);
+        let mut next = sample_record();
+        next.id.push('b');
+        let json = serde_json::to_string(&first).unwrap();
+        for suffix in ["", "\r", "\n", "\n  "] {
+            let original = format!("{json}{suffix}");
+            fs::write(&path, &original).unwrap();
+            append_record(&path, &next).unwrap();
+            let contents = fs::read_to_string(&path).unwrap();
+            assert!(contents.starts_with(&original));
+            assert!(contents.ends_with('\n'));
+            let records: Vec<HistoryRecord> = contents
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(records, [first.clone(), next.clone()]);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn append_leaves_a_truncated_tail_untouched() {
+        let path = std::env::temp_dir().join(format!("history-{}", ulid::Ulid::generate()));
+        let record = sample_record();
+        for suffix in [b"{".as_slice(), b"\xe4\xb8"] {
+            let mut original = serde_json::to_vec(&record).unwrap();
+            original.push(b'\n');
+            original.extend_from_slice(suffix);
+            fs::write(&path, &original).unwrap();
+            assert!(append_record(&path, &record).is_err());
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_refuses_a_symlink_like_history_reads_do() {
+        let dir = std::env::temp_dir().join(format!("history-{}", ulid::Ulid::generate()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("2026-06.jsonl");
+        let target = dir.join("original");
+        fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(append_record(&path, &sample_record()).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

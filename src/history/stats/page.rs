@@ -10,8 +10,8 @@ use anyhow::{bail, Context, Result};
 use time::OffsetDateTime;
 
 use super::{
-    fingerprint_file_set, reconcile_if_initialized, validate_record, AggregateStats,
-    FileSetFingerprint, HistoryEvent, HistoryPageResult, HistoryService, Hooks,
+    reconcile_if_initialized, validate_record, AggregateStats, FileSetFingerprint, HistoryEvent,
+    HistoryPageResult, HistoryService, Hooks,
 };
 use crate::history::{
     reverse::ReverseLineReader, HistoryQuery, HistoryRecord, DEFAULT_HISTORY_PAGE_LIMIT,
@@ -41,7 +41,7 @@ impl HistoryService {
         let query = PreparedHistoryQuery::new(query)?;
         for attempt in 0..2 {
             inner.hooks.before_scan_attempt();
-            let before = fingerprint_file_set(&inner.dir, &inner.hooks)?;
+            let before = inner.fingerprint()?;
             #[cfg(not(feature = "history-search"))]
             let read = page_once(&inner.dir, &before, &query, &inner.hooks);
             #[cfg(feature = "history-search")]
@@ -61,7 +61,7 @@ impl HistoryService {
                 page_once(&inner.dir, &before, &query, &inner.hooks)
             };
             match read {
-                Ok(page) if fingerprint_file_set(&inner.dir, &inner.hooks)? == before => {
+                Ok(page) if inner.fingerprint()? == before => {
                     // 只发布首次读前后指纹一致的索引，重试不复用失败的快照。
                     #[cfg(feature = "history-search")]
                     if gate.is_some() && !inner.search_invalidated {

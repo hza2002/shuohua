@@ -151,6 +151,21 @@ struct ServiceInner {
 }
 
 impl ServiceInner {
+    fn fingerprint(&mut self) -> Result<FileSetFingerprint> {
+        let current = fingerprint_file_set(&self.dir, &self.hooks);
+        // watcher 可能漏报。任何读取发现文件变化都应释放旧文本，即使本次没有搜索。
+        #[cfg(feature = "history-search")]
+        if current.is_err()
+            || self
+                .search_index
+                .as_ref()
+                .is_some_and(|index| current.as_ref().ok() != Some(&index.fingerprint))
+        {
+            self.clear_search_cache();
+        }
+        current
+    }
+
     // 正在检索的索引由读取方持有，只在文件集指纹复验成功后归还。
     fn clear_search_cache(&mut self) {
         #[cfg(feature = "history-search")]
@@ -453,7 +468,7 @@ impl HistoryService {
                     })?;
                 if outcome.deleted {
                     events.push(HistoryEvent::Changed);
-                    let scan = scan_stable(&inner)?;
+                    let scan = scan_stable(&mut inner)?;
                     apply_scan_outcome(&mut inner, scan);
                 }
                 (outcome.deleted, audio_dir, inner.deleter.clone())
@@ -489,14 +504,7 @@ impl HistoryService {
             let mut inner = self.inner.lock().expect("history service lock poisoned");
             reconcile_if_initialized(&mut inner, events)?;
             let audio_dir = assets::audio_dir_for_history_dir(&inner.dir);
-            cleanup_preview_stable(
-                &inner.dir,
-                &audio_dir,
-                lower,
-                upper,
-                filter.scope,
-                &inner.hooks,
-            )
+            cleanup_preview_stable(&mut inner, &audio_dir, lower, upper, filter.scope)
         })?;
         Ok(CleanupPreview {
             filter,
@@ -629,7 +637,7 @@ impl HistoryService {
             result.missing = (safe_ids.len().saturating_sub(deleted_ids.len())) as u64;
             if !deleted_ids.is_empty() {
                 events.push(HistoryEvent::Changed);
-                let scan = scan_stable(&inner)?;
+                let scan = scan_stable(&mut inner)?;
                 apply_scan_outcome(&mut inner, scan);
             }
         }
@@ -789,16 +797,14 @@ fn ensure_index<'a>(
         }
     }
 
-    if matches!(inner.state, IndexState::Uninitialized) {
-        apply_scan_outcome(inner, scan_stable(inner)?);
-    } else {
-        reconcile_if_initialized(inner, events)?;
-        // 相同长度的外部改写可能与自身追加重叠。只有统计请求才需要
-        // 重新校验写过的分片，连续追加和普通分页不必反复扫描。
-        if matches!(&inner.state, IndexState::Ready(index) if index.fingerprints != inner.observed)
-        {
-            apply_scan_outcome(inner, scan_stable(inner)?);
-        }
+    reconcile_if_initialized(inner, events)?;
+    // 相同长度的外部改写可能与自身追加重叠。只有统计请求才需要
+    // 重新校验写过的分片，连续追加和普通分页不必反复扫描。
+    if matches!(inner.state, IndexState::Uninitialized)
+        || matches!(&inner.state, IndexState::Ready(index) if index.fingerprints != inner.observed)
+    {
+        let outcome = scan_stable(inner)?;
+        apply_scan_outcome(inner, outcome);
     }
 
     Ok(match &inner.state {
@@ -850,7 +856,7 @@ fn reconcile_if_initialized(
     if matches!(inner.state, IndexState::Uninitialized) {
         return Ok(());
     }
-    let current = fingerprint_file_set(&inner.dir, &inner.hooks)?;
+    let current = inner.fingerprint()?;
     if inner
         .failed
         .as_ref()
@@ -927,18 +933,16 @@ enum ScanOutcome {
     },
 }
 
-fn scan_stable(inner: &ServiceInner) -> Result<ScanOutcome> {
-    let dir = &inner.dir;
-    let hooks = &inner.hooks;
+fn scan_stable(inner: &mut ServiceInner) -> Result<ScanOutcome> {
     let mut last_fingerprint = FileSetFingerprint(Vec::new());
     let mut last_error = None;
     for attempt in 0..2 {
-        hooks.before_scan_attempt();
-        let before = fingerprint_file_set(dir, hooks)?;
+        inner.hooks.before_scan_attempt();
+        let before = inner.fingerprint()?;
         last_fingerprint = before.clone();
         match scan_once(inner, &before) {
             Ok(index) => {
-                let after = fingerprint_file_set(dir, hooks)?;
+                let after = inner.fingerprint()?;
                 if before == after {
                     return Ok(ScanOutcome::Ready(index));
                 }
@@ -1045,20 +1049,27 @@ struct CleanupCandidates {
 /// 与 page/stats 相同的双 fingerprint 稳定读取：读前后 file-set fingerprint 一致才接受，
 /// 否则 retry once。扫描期间不持有额外锁，只读文件。
 fn cleanup_preview_stable(
-    dir: &Path,
+    inner: &mut ServiceInner,
     audio_dir: &Path,
     lower: Option<OffsetDateTime>,
     upper: Option<OffsetDateTime>,
     scope: CleanupScope,
-    hooks: &Hooks,
 ) -> Result<CleanupCandidates> {
     let mut last_error = None;
     for attempt in 0..2 {
-        hooks.before_scan_attempt();
-        let before = fingerprint_file_set(dir, hooks)?;
-        match cleanup_preview_once(dir, audio_dir, lower, upper, scope, &before, hooks) {
+        inner.hooks.before_scan_attempt();
+        let before = inner.fingerprint()?;
+        match cleanup_preview_once(
+            &inner.dir,
+            audio_dir,
+            lower,
+            upper,
+            scope,
+            &before,
+            &inner.hooks,
+        ) {
             Ok(candidates) => {
-                if fingerprint_file_set(dir, hooks)? == before {
+                if inner.fingerprint()? == before {
                     return Ok(candidates);
                 }
                 last_error = Some("unstable history source during cleanup preview".to_string());
@@ -2506,6 +2517,53 @@ mod tests {
         assert!(service.inner.lock().unwrap().search_index.is_none());
         assert_eq!(service.page(query).unwrap().matched, Some(0));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "history-search")]
+    #[test]
+    fn non_search_reads_evict_text_after_a_missed_external_delete() {
+        use crate::history::{CleanupFilter, CleanupScope, CleanupWindow};
+
+        fn check(read: impl FnOnce(&HistoryService)) {
+            let dir = temp_dir("search-missed-delete");
+            let at = datetime!(2026-06-10 12:00 UTC);
+            write_line(&dir, record("a", at, "needle"));
+            let service =
+                HistoryService::with_test_hooks(dir.clone(), offset!(+0), TestHooks::default());
+            let query = HistoryQuery {
+                query: Some("needle".into()),
+                ..HistoryQuery::default()
+            };
+            assert_eq!(service.page(query).unwrap().matched, Some(1));
+            let cached = || service.inner.lock().unwrap().search_index.is_some();
+            assert!(cached());
+            fs::remove_file(path_for_month_in_dir(&dir, at)).unwrap();
+            read(&service);
+            assert!(!cached());
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        check(|service| assert!(service.page(HistoryQuery::default()).unwrap().is_empty()));
+        check(|service| {
+            let stats = service.stats();
+            assert_eq!(stats.status, HistoryStatsStatus::Ready);
+            assert_eq!(stats.total.records, 0);
+        });
+        #[cfg(unix)]
+        check(|service| {
+            let path = service.history_dir_for_watcher().join("2026-06.jsonl");
+            std::os::unix::fs::symlink("missing", path).unwrap();
+            assert!(service.page(HistoryQuery::default()).is_err());
+        });
+        check(|service| {
+            let preview = service
+                .preview_cleanup(CleanupFilter {
+                    scope: CleanupScope::RecordAndAudio,
+                    window: CleanupWindow::All,
+                })
+                .unwrap();
+            assert!(preview.ids.is_empty());
+        });
     }
 
     #[cfg(feature = "history-search")]

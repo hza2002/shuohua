@@ -228,14 +228,14 @@ impl DirtySet {
     }
 }
 
-type HourlyStats = BTreeMap<LocalHour, AggregateStats>;
+type ShardStats = Vec<(LocalHour, AggregateStats)>;
 
 struct Index {
     offset: UtcOffset,
     total: AggregateStats,
-    hourly: HourlyStats,
+    hourly: BTreeMap<LocalHour, AggregateStats>,
     // 只保存稳定扫描过的分片，追加成功时不为旧统计换上新指纹。
-    shards: BTreeMap<FileFingerprintEntry, Arc<HourlyStats>>,
+    shards: BTreeMap<FileFingerprintEntry, Arc<ShardStats>>,
     fingerprints: FileSetFingerprint,
 }
 
@@ -375,12 +375,14 @@ impl HistoryService {
         self.with_events(|events| {
             let mut inner = self.inner.lock().expect("history service lock poisoned");
             let offset = inner.local_offset;
-            match ensure_index(&mut inner, events) {
+            let view = ensure_index(&mut inner, events);
+            let now = local_hour(OffsetDateTime::now_utc(), offset);
+            match view {
                 Ok(IndexView::Ready(index)) => {
-                    stats_snapshot(index, offset, HistoryStatsStatus::Ready, None)
+                    stats_snapshot(index, now, HistoryStatsStatus::Ready, None)
                 }
                 Ok(IndexView::Stale { index, error }) => {
-                    stats_snapshot(index, offset, HistoryStatsStatus::Stale, Some(error))
+                    stats_snapshot(index, now, HistoryStatsStatus::Stale, Some(error))
                 }
                 Ok(IndexView::Unavailable { error }) => HistoryStatsSnapshot {
                     status: HistoryStatsStatus::Unavailable,
@@ -975,37 +977,26 @@ fn scan_once(inner: &ServiceInner, before: &FileSetFingerprint) -> Result<Index>
         let path = inner.dir.join(&entry.name);
         let shard = match previous.and_then(|index| index.shards.get(entry)) {
             Some(cached) => Arc::clone(cached),
-            None => {
-                let mut hourly = HourlyStats::new();
-                scan_shard(&path, offset, &inner.hooks, &mut hourly)?;
-                Arc::new(hourly)
-            }
+            None => Arc::new(scan_shard(&path, offset, &inner.hooks)?),
         };
         // 文件月份和本地统计月份可能不同，多个分片也可能贡献同一小时。
-        for (&hour, &stats) in shard.iter() {
+        for &(hour, stats) in shard.iter() {
             index.hourly.entry(hour).or_default().add_stats(stats);
+            index.total.add_stats(stats);
         }
         index.shards.insert(entry.clone(), shard);
-    }
-    for &stats in index.hourly.values() {
-        index.total.add_stats(stats);
     }
     Ok(index)
 }
 
-fn scan_shard(
-    path: &Path,
-    offset: UtcOffset,
-    hooks: &Hooks,
-    hourly: &mut HourlyStats,
-) -> Result<()> {
+fn scan_shard(path: &Path, offset: UtcOffset, hooks: &Hooks) -> Result<ShardStats> {
+    let mut hourly = ShardStats::new();
     let mut previous_key = None;
     super::jsonl::visit(path, |record, line_no| {
         validate_record(&record, path, line_no)?;
-        let key = (record.started_at, record.id.clone());
         if previous_key
             .as_ref()
-            .is_some_and(|previous| previous > &key)
+            .is_some_and(|(at, id)| (at, id) > (&record.started_at, &record.id))
         {
             bail!(
                 "history records are not monotonic by (started_at,id) at {}:{}",
@@ -1013,13 +1004,21 @@ fn scan_shard(
                 line_no
             );
         }
-        previous_key = Some(key);
         let hour = local_hour(record.started_at, offset);
-        hourly.entry(hour).or_default().add_record(&record);
+        // 分片按时间排序，偏移固定，同一小时的记录连续出现。
+        match hourly.last_mut() {
+            Some((last, stats)) if *last == hour => stats.add_record(&record),
+            _ => {
+                let mut stats = AggregateStats::default();
+                stats.add_record(&record);
+                hourly.push((hour, stats));
+            }
+        }
+        previous_key = Some((record.started_at, record.id));
         Ok(())
     })?;
     hooks.after_read_file();
-    Ok(())
+    Ok(hourly)
 }
 
 #[derive(Default)]
@@ -1134,19 +1133,24 @@ fn validate_record(record: &HistoryRecord, path: &Path, line_no: usize) -> Resul
 
 fn stats_snapshot(
     index: &Index,
-    offset: UtcOffset,
+    now: LocalHour,
     status: HistoryStatsStatus,
     error: Option<String>,
 ) -> HistoryStatsSnapshot {
-    let now = OffsetDateTime::now_utc().to_offset(offset);
     let mut current_month = AggregateStats::default();
     let mut today = AggregateStats::default();
-    for (hour, stats) in &index.hourly {
-        if hour.year == now.year() && hour.month == u8::from(now.month()) {
-            current_month.add_stats(*stats);
-            if hour.day == now.day() {
-                today.add_stats(*stats);
-            }
+    let start = LocalHour {
+        day: 1,
+        hour: 0,
+        ..now
+    };
+    for (hour, stats) in index.hourly.range(start..) {
+        if (hour.year, hour.month) != (now.year, now.month) {
+            break;
+        }
+        current_month.add_stats(*stats);
+        if hour.day == now.day {
+            today.add_stats(*stats);
         }
     }
     HistoryStatsSnapshot {
@@ -1745,6 +1749,41 @@ mod tests {
             2
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stats_count_the_full_local_month_and_day_at_leap_year_boundaries() {
+        let dir = temp_dir("month-range");
+        let offset = offset!(+8);
+        for (id, at) in [
+            ("a", datetime!(2023-02-01 00:00 UTC)),
+            ("b", datetime!(2024-01-31 15:59 UTC)),
+            ("c", datetime!(2024-01-31 16:00 UTC)),
+            ("d", datetime!(2024-01-31 16:01 UTC)),
+            ("e", datetime!(2024-02-29 15:59 UTC)),
+            ("f", datetime!(2024-02-29 16:00 UTC)),
+        ] {
+            write_line(&dir, record(id, at, "word"));
+        }
+        let service = HistoryService::with_test_hooks(dir.clone(), offset, TestHooks::default());
+        assert_eq!(service.stats().total.records, 6);
+        let inner = service.inner.lock().unwrap();
+        let super::IndexState::Ready(index) = &inner.state else {
+            panic!("expected ready statistics");
+        };
+        for (at, month, day) in [
+            (datetime!(2024-01-31 15:59 UTC), 1, 1),
+            (datetime!(2024-01-31 16:00 UTC), 3, 2),
+            (datetime!(2024-02-29 15:59 UTC), 3, 1),
+            (datetime!(2024-02-29 16:00 UTC), 1, 1),
+            (datetime!(2025-02-01 00:00 UTC), 0, 0),
+        ] {
+            let now = super::local_hour(at, offset);
+            let stats = super::stats_snapshot(index, now, HistoryStatsStatus::Ready, None);
+            assert_eq!(stats.current_month.records, month, "{now:?}");
+            assert_eq!(stats.today.records, day, "{now:?}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

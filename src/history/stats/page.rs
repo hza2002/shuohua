@@ -1,4 +1,9 @@
 //! HistoryService 分页、搜索和多分片归并。只有经过文件集复查的结果能离开此模块。
+#[cfg(feature = "history-search")]
+mod search;
+#[cfg(feature = "history-search")]
+pub(super) use search::SearchIndex;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -26,6 +31,13 @@ impl HistoryService {
         query: HistoryQuery,
         events: &mut Vec<HistoryEvent>,
     ) -> Result<HistoryPageResult> {
+        // 全文搜索仍然串行，先等搜索锁，再取操作锁。append 和 resume 只取操作锁。
+        #[cfg(feature = "history-search")]
+        let gate = query.query.is_some().then(|| {
+            self.search_gate
+                .lock()
+                .expect("history search lock poisoned")
+        });
         let lock = || self.inner.lock().expect("history service lock poisoned");
         let mut inner = lock();
         reconcile_if_initialized(&mut inner, events)?;
@@ -33,9 +45,30 @@ impl HistoryService {
         for attempt in 0..2 {
             inner.hooks.before_scan_attempt();
             let before = fingerprint_file_set(&inner.dir, &inner.hooks)?;
+            #[cfg(not(feature = "history-search"))]
             let read = page_once(&inner.dir, &before, &query, &inner.hooks);
+            #[cfg(feature = "history-search")]
+            let mut pending = None;
+            #[cfg(feature = "history-search")]
+            let read = if gate.is_some() && attempt == 0 {
+                // 只有首次搜索在锁外读。与写入相撞时丢弃结果，持锁重试一次。
+                let dir = inner.dir.clone();
+                let hooks = inner.hooks.clone();
+                pending = inner.search_index.take();
+                drop(inner);
+                let result = search::read(&mut pending, &dir, &before, &query, &hooks);
+                inner = lock();
+                result
+            } else {
+                page_once(&inner.dir, &before, &query, &inner.hooks)
+            };
             match read {
                 Ok(page) if fingerprint_file_set(&inner.dir, &inner.hooks)? == before => {
+                    // 只发布首次读前后指纹一致的索引，重试不复用失败的快照。
+                    #[cfg(feature = "history-search")]
+                    if gate.is_some() {
+                        inner.search_index = pending;
+                    }
                     return Ok(page);
                 }
                 Err(error) if attempt == 1 => bail!("{error}"),

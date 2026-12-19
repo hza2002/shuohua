@@ -127,6 +127,7 @@ default = []
 history-stream = []
 history-reverse = []
 history-incremental = []
+history-search = []
 # Development-only tools. Do not enable in release builds.
 dev = []
 

@@ -127,11 +127,15 @@ pub enum HistoryEvent {
 
 #[derive(Clone)]
 pub struct HistoryService {
+    #[cfg(feature = "history-search")]
+    search_gate: Arc<Mutex<()>>,
     inner: Arc<Mutex<ServiceInner>>,
     events: broadcast::Sender<HistoryEvent>,
 }
 
 struct ServiceInner {
+    #[cfg(feature = "history-search")]
+    search_index: Option<page::SearchIndex>,
     dir: PathBuf,
     local_offset: UtcOffset,
     state: IndexState,
@@ -141,6 +145,16 @@ struct ServiceInner {
     hooks: Hooks,
     /// 删除音频文件的策略：生产=移到系统废纸篓；测试=移到临时目录/直接删。
     deleter: FileDeleter,
+}
+
+impl ServiceInner {
+    // 正在检索的索引由读取方持有，只在文件集指纹复验成功后归还。
+    fn clear_search_cache(&mut self) {
+        #[cfg(feature = "history-search")]
+        {
+            self.search_index = None;
+        }
+    }
 }
 
 enum IndexState {
@@ -296,7 +310,11 @@ impl HistoryService {
     ) -> Self {
         let (events, _rx) = broadcast::channel(128);
         Self {
+            #[cfg(feature = "history-search")]
+            search_gate: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(ServiceInner {
+                #[cfg(feature = "history-search")]
+                search_index: None,
                 dir,
                 local_offset,
                 state: IndexState::Uninitialized,
@@ -428,6 +446,7 @@ impl HistoryService {
             let audio_dir = assets::audio_dir_for_history_dir(&inner.dir);
             assets::preflight_history_delete_audio_in_dir(&audio_dir, id)?;
             let hooks = inner.hooks.clone();
+            inner.clear_search_cache();
             let outcome =
                 store::delete_record_in_dir(&inner.dir, id, inner.local_offset, move || {
                     hooks.before_history_delete_rename();
@@ -592,6 +611,7 @@ impl HistoryService {
                 }
             }
             let hooks = inner.hooks.clone();
+            inner.clear_search_cache();
             let outcome = store::delete_records_in_dir(
                 &inner.dir,
                 &safe_ids,
@@ -655,6 +675,7 @@ impl HistoryService {
             reconcile_if_initialized(&mut inner, &mut events)?;
             let path = store::path_for_month_in_dir(&inner.dir, record.started_at);
             store::append_record(&path, &record)?;
+            inner.clear_search_cache();
             #[cfg(test)]
             if let Some(hook) = &inner.hooks.after_append {
                 hook();
@@ -697,6 +718,7 @@ impl HistoryService {
         let mut events = Vec::new();
         {
             let mut inner = self.inner.lock().expect("history service lock poisoned");
+            inner.clear_search_cache();
             let was_clean = inner.dirty.is_empty();
             inner.dirty.mark_all();
             if was_clean && !matches!(inner.state, IndexState::Uninitialized) {
@@ -866,11 +888,21 @@ fn mark_paths_dirty(inner: &mut ServiceInner, paths: &[PathBuf], events: &mut Ve
                     error = ?error,
                     "history watcher could not fingerprint changed path"
                 );
+                inner.clear_search_cache();
                 inner.dirty.mark_month(name);
                 marked = true;
                 continue;
             }
         };
+        // 搜索可以早于统计初始化，不能用统计的 observed 判断检索索引是否过期。
+        #[cfg(feature = "history-search")]
+        if inner
+            .search_index
+            .as_ref()
+            .is_some_and(|index| observed_entry(&index.fingerprint, &name) != current.as_ref())
+        {
+            inner.clear_search_cache();
+        }
         if observed_entry(&inner.observed, &name) == current.as_ref() {
             continue;
         }
@@ -2443,6 +2475,214 @@ mod tests {
 
         assert!(error.to_string().contains("symlink"), "{error:#}");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "history-search")]
+    #[test]
+    fn watcher_echo_keeps_the_validated_search_index() {
+        let dir = temp_dir("search-watcher-echo");
+        let at = datetime!(2026-06-10 12:00 UTC);
+        write_line(&dir, record("a", at, "Rust"));
+        let service =
+            HistoryService::with_test_hooks(dir.clone(), offset!(+0), TestHooks::default());
+        let path = path_for_month_in_dir(&dir, at);
+        let query = HistoryQuery {
+            query: Some("Rust".into()),
+            ..HistoryQuery::default()
+        };
+        assert_eq!(service.page(query.clone()).unwrap().matched, Some(1));
+        // 仅搜索时统计索引尚未建立，watcher 也要按检索索引自身的指纹判断。
+        service.mark_history_paths_changed(std::slice::from_ref(&path));
+        assert!(service.inner.lock().unwrap().search_index.is_some());
+        assert_eq!(service.stats().total.records, 1);
+        service.mark_history_paths_changed(std::slice::from_ref(&path));
+        assert!(service.inner.lock().unwrap().search_index.is_some());
+        fs::remove_file(&path).unwrap();
+        service.mark_history_paths_changed(&[path]);
+        assert!(service.inner.lock().unwrap().search_index.is_none());
+        assert_eq!(service.page(query).unwrap().matched, Some(0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "history-search")]
+    #[test]
+    fn search_reuses_validated_rows_and_rechecks_damaged_shards() {
+        let dir = temp_dir("search-cache");
+        let at = datetime!(2026-06-10 12:00 UTC);
+        write_line(&dir, record("a", at, "Rust"));
+        write_line(&dir, record("b", at, "Rust two"));
+        let path = path_for_month_in_dir(&dir, at);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b" \r\n\n{")
+            .unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let hooks = TestHooks::default().with_after_read_file({
+            let reads = Arc::clone(&reads);
+            move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let service = HistoryService::with_test_hooks(dir.clone(), offset!(+0), hooks);
+        let query = HistoryQuery {
+            query: Some("RUST".into()),
+            limit: 1,
+            ..Default::default()
+        };
+        let cold = service.page(query.clone()).unwrap();
+        assert_eq!(cold.matched, Some(2));
+        assert_eq!(cold.stats.unwrap().words, 3);
+        assert_ids(&cold, &["b"]);
+        reads.store(0, Ordering::SeqCst);
+        let hot = service
+            .page(HistoryQuery {
+                before: Some(at),
+                before_id: Some("b".into()),
+                ..query.clone()
+            })
+            .unwrap();
+        assert_ids(&hot, &["a"]);
+        assert_eq!(hot.matched, Some(2));
+        assert_eq!(hot.stats.unwrap().words, 3);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        fs::write(&path, b"broken\n").unwrap();
+        assert!(service
+            .page(query)
+            .unwrap_err()
+            .to_string()
+            .contains("parse history line"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "history-search")]
+    #[test]
+    fn append_cannot_certify_an_external_edit_to_an_indexed_row() {
+        let dir = temp_dir("search-append-edit");
+        let at = datetime!(2026-06-10 12:00 UTC);
+        write_line(&dir, record("a", at, "Rust"));
+        let path = path_for_month_in_dir(&dir, at);
+        let first = fs::read_to_string(&path).unwrap();
+        let shard = path.clone();
+        let hooks = TestHooks::default().with_after_append(move || {
+            // append 写入后、读取新指纹前，等长改写原记录。
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&shard)
+                .unwrap()
+                .write_all(first.replace("Rust", "Java").as_bytes())
+                .unwrap();
+        });
+        let service = HistoryService::with_test_hooks(dir.clone(), offset!(+0), hooks);
+        assert_eq!(service.stats().total.records, 1);
+        let search = |term: &str| {
+            service
+                .page(HistoryQuery {
+                    query: Some(term.into()),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        assert_ids(&search("Rust"), &["a"]);
+        service.append(record("b", at, "other")).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("Java"));
+        assert_ids(&search("Java"), &["a"]);
+        service.mark_history_paths_changed(&[path]);
+        assert_ids(&search("Java"), &["a"]);
+        assert_eq!(search("Rust").matched, Some(0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "history-search")]
+    #[test]
+    fn deleting_history_drops_cached_text_before_the_next_search() {
+        let dir = temp_dir("evict-on-delete");
+        let at = datetime!(2026-06-10 12:00 UTC);
+        for id in [
+            "01KB1KQ4GF8AFS76W7W7HZ5VSZ",
+            "01KB1KQ4GF8AFS76W7W7HZ5VT0",
+            "01KB1KQ4GF8AFS76W7W7HZ5VT1",
+        ] {
+            write_line(&dir, record(id, at, "needle"));
+        }
+        let service =
+            HistoryService::with_test_hooks(dir.clone(), offset!(+0), TestHooks::default());
+        let cached = || service.inner.lock().unwrap().search_index.is_some();
+        let heat = || {
+            let page = service
+                .page(HistoryQuery {
+                    query: Some("needle".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(cached());
+            page.records[0].id.clone()
+        };
+        assert!(service.delete(&heat()).unwrap().record_deleted);
+        assert!(!cached());
+        assert_eq!(
+            service
+                .execute_record_cleanup(vec![heat()])
+                .unwrap()
+                .deleted,
+            1
+        );
+        assert!(!cached());
+        heat();
+        let path = path_for_month_in_dir(&dir, at);
+        fs::remove_file(&path).unwrap();
+        service.mark_history_paths_changed(&[path]);
+        assert!(!cached());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "history-search")]
+    #[test]
+    fn search_allows_append_and_resume_then_retries_with_fresh_totals() {
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+
+        let dir = temp_dir("search-concurrent-append");
+        let at = datetime!(2026-06-12 00:00 UTC);
+        write_line(&dir, record("a", at, "needle"));
+        let (started, wait_started) = mpsc::channel();
+        let (resume, wait_resume) = mpsc::channel();
+        let pause_once = Mutex::new(Some(wait_resume));
+        let hooks = TestHooks::default().with_after_read_file(move || {
+            let pause = pause_once.lock().unwrap().take();
+            if let Some(pause) = pause {
+                started.send(()).unwrap();
+                pause.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
+        let service = HistoryService::with_test_hooks(dir.clone(), offset!(+0), hooks);
+        let reader = service.clone();
+        let search = std::thread::spawn(move || {
+            reader
+                .page(HistoryQuery {
+                    limit: 1,
+                    query: Some("NEEDLE".into()),
+                    ..Default::default()
+                })
+                .unwrap()
+        });
+        wait_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        service.append(record("b", at, "needle two")).unwrap();
+        let latest = service
+            .page(HistoryQuery {
+                limit: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_ids(&latest, &["b"]);
+        resume.send(()).unwrap();
+        let page = search.join().unwrap();
+        assert_ids(&page, &["b"]);
+        assert_eq!(page.matched, Some(2));
+        assert_eq!(page.stats.unwrap().words, 3);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

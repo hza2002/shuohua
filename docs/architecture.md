@@ -64,7 +64,7 @@ src/
 
 `history` owns persisted records、bounded pagination、summary stats、year/month/day analytics、record/audio deletion、retained-audio association。JSONL 仍是唯一持久化数据；内存索引只是从 JSONL 派生的可重建缓存，不落盘。
 
-daemon 启动只创建 `HistoryService` 和目录 watcher，随后绑定 IPC 并注册热键。此时不列举、打开或扫描 history 分片。TUI 启动只发送 `subscribe`，第一次进入 History 页才请求当前页、统计和可见图表。首个 stats 或 analytics 请求在 `spawn_blocking` 中初始化索引。初始化和更新索引时持有同一把操作锁。单独的分页、续写查询和追加不会触发首次建索引。
+daemon 启动只创建 `HistoryService` 和目录 watcher，随后绑定 IPC 并注册热键。此时不列举、打开或扫描 history 分片。TUI 启动只发送 `subscribe`，第一次进入 History 页才请求当前页、统计和可见图表。首个 stats 或 analytics 请求在 `spawn_blocking` 中初始化索引。初始化和更新索引时持有同一把操作锁。单独的分页、续写查询和追加不会触发统计索引的首次构建。
 
 Watcher 只负责创建 history 目录、监听目录并 mark dirty；callback 不 parse JSONL。实际 reconcile 在 request time 执行：读取前取 metadata fingerprint，bounded scan/read，读取后复查 file set fingerprint，一致才接受；不一致 retry once。fingerprint 是跨平台 metadata identity/change marker（macOS/Linux 用 dev/ino/ctime/mtime/len；其他平台可降级），正常路径不做 content hash。
 
@@ -79,6 +79,9 @@ External edits 语义是 eventually consistent：watcher 事件或下一次 requ
 - `history-stream` 让统计和清理预览逐行读取 JSONL。读取缓冲随最长行增长，统计桶和预览结果另计。删除重写仍严格校验每行，不能跳过损坏的尾行。
 - `history-reverse` 把分页和搜索的倒读块从 1 KiB 增至 16 KiB。两种模式都按字节查找换行符，跨块长行以倍增方式拼接，整行读完才校验 UTF-8。每个活跃的分片游标复用自己的缓冲区，归并时读完分片就释放文件和缓冲区。
 - `history-incremental` 将分片复用范围扩展到外部编辑。时区偏移变化或 watcher 报错后下一次重建强制全扫。统计缓存只含指纹和小时统计，不保存原文。
+- `history-search` 让带 `query` 的请求先取搜索锁，再取操作锁。仅首次全文扫描释放操作锁，归档和续写可以继续。扫描前后都在操作锁内检查文件集指纹，变化或读取失败时丢弃首轮结果，持操作锁重试一次。搜索之间仍串行，无关键词的分页保持原有锁范围。
+  无分页游标的全文搜索会尝试缓存小写检索文本、行位置和统计，按行估算的内存预算为 32 MiB。超过预算的文件集继续扫描，直到文件集变化。搜索缓存仅在文件集指纹一致时复用，不随追加增量更新。单删、批删、监听异常或分片指纹变化会释放已有缓存。相同指纹的重复通知保留检索索引。正在搜索的请求可以暂时持有旧数据，复查失败后丢弃。缓存不写入磁盘。
+
 **跨平台**：AppKit/core-graphics/objc2 依赖只挂 macOS target。真做 Linux/Windows 时补各平台 sibling（`_darwin.rs` / `overlay/<platform>/`），在此之前不提前扩大 trait 面。
 
 ## 4. 技术选型

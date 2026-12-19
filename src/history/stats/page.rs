@@ -1,10 +1,9 @@
 //! HistoryService 分页、搜索和多分片归并。只有经过文件集复查的结果能离开此模块。
-#[cfg(feature = "history-search")]
 mod search;
-#[cfg(feature = "history-search")]
 pub(super) use search::SearchIndex;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, Context, Result};
 use time::OffsetDateTime;
@@ -14,7 +13,7 @@ use super::{
     HistoryPageResult, HistoryService, Hooks,
 };
 use crate::history::{
-    reverse::ReverseLineReader, HistoryQuery, HistoryRecord, DEFAULT_HISTORY_PAGE_LIMIT,
+    jsonl, reverse::ReverseLineReader, HistoryQuery, HistoryRecord, DEFAULT_HISTORY_PAGE_LIMIT,
     MAX_HISTORY_PAGE_LIMIT,
 };
 
@@ -29,7 +28,6 @@ impl HistoryService {
         events: &mut Vec<HistoryEvent>,
     ) -> Result<HistoryPageResult> {
         // 全文搜索仍然串行，先等搜索锁，再取操作锁。append 和 resume 只取操作锁。
-        #[cfg(feature = "history-search")]
         let gate = query.query.is_some().then(|| {
             self.search_gate
                 .lock()
@@ -42,29 +40,26 @@ impl HistoryService {
         for attempt in 0..2 {
             inner.hooks.before_scan_attempt();
             let before = inner.fingerprint()?;
-            #[cfg(not(feature = "history-search"))]
-            let read = page_once(&inner.dir, &before, &query, &inner.hooks);
-            #[cfg(feature = "history-search")]
             let mut pending = None;
-            #[cfg(feature = "history-search")]
             let read = if gate.is_some() && attempt == 0 {
                 // 只有首次搜索在锁外读。与写入相撞时丢弃结果，持锁重试一次。
                 let dir = inner.dir.clone();
                 let hooks = inner.hooks.clone();
                 pending = inner.search_index.take();
-                inner.search_invalidated = false;
+                let invalidated = inner.search_invalidated.clone();
+                invalidated.store(false, Ordering::Relaxed);
                 drop(inner);
-                let result = search::read(&mut pending, &dir, &before, &query, &hooks);
+                let result =
+                    search::read(&mut pending, &dir, &before, &query, &hooks, &invalidated);
                 inner = lock();
                 result
             } else {
-                page_once(&inner.dir, &before, &query, &inner.hooks)
+                scan(&inner.dir, &before, &query, &inner.hooks, None, |_| {})
             };
             match read {
                 Ok(page) if inner.fingerprint()? == before => {
                     // 只发布首次读前后指纹一致的索引，重试不复用失败的快照。
-                    #[cfg(feature = "history-search")]
-                    if gate.is_some() && !inner.search_invalidated {
+                    if gate.is_some() && !inner.search_invalidated.load(Ordering::Relaxed) {
                         inner.search_index = pending;
                     }
                     return Ok(page);
@@ -114,37 +109,31 @@ fn normalize_history_limit(limit: usize) -> usize {
     }
 }
 
-fn page_once(
-    dir: &Path,
-    fingerprint: &FileSetFingerprint,
-    query: &PreparedHistoryQuery,
-    hooks: &Hooks,
-) -> Result<HistoryPageResult> {
-    scan(dir, fingerprint, query, hooks, |_, _, _, record| {
-        query
-            .query
-            .as_deref()
-            .is_none_or(|term| searchable_text(record).contains(term))
-    })
-}
-
 fn scan(
     dir: &Path,
     fingerprint: &FileSetFingerprint,
     query: &PreparedHistoryQuery,
     hooks: &Hooks,
-    mut matches: impl FnMut(usize, u64, usize, &HistoryRecord) -> bool,
+    invalidated: Option<&AtomicBool>,
+    mut on_match: impl FnMut(&HeapEntry),
 ) -> Result<HistoryPageResult> {
     // matched 和 stats 属于整个查询，只有进入分页归并的记录受游标限制。
     let mut stats = query.query.as_ref().map(|_| AggregateStats::default());
-    let mut includes = |shard, offset, len, record: &HistoryRecord| {
-        if !matches(shard, offset, len, record) {
-            return false;
+    let finder = query.query.as_deref().map(memchr::memmem::Finder::new);
+    let mut includes = |record: &HistoryRecord| {
+        if invalidated.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            bail!("history changed during search");
+        }
+        if finder
+            .as_ref()
+            .is_some_and(|term| !matches_term(record, term))
+        {
+            return Ok(false);
         }
         if let Some(stats) = &mut stats {
             stats.add_record(record);
         }
-        query.before_cursor(record.started_at, &record.id)
+        Ok(query.before_cursor(record.started_at, &record.id))
     };
     let mut heap = std::collections::BinaryHeap::new();
     for (shard, entry) in fingerprint.0.iter().enumerate() {
@@ -159,6 +148,7 @@ fn scan(
         let Some(entry) = heap.pop() else {
             break;
         };
+        on_match(&entry);
         if records.len() < query.limit {
             records.push(entry.record);
         }
@@ -197,29 +187,14 @@ impl ShardCursor {
 
     fn next_matching(
         mut self,
-        includes: &mut impl FnMut(usize, u64, usize, &HistoryRecord) -> bool,
+        includes: &mut impl FnMut(&HistoryRecord) -> Result<bool>,
     ) -> Result<Option<HeapEntry>> {
         while let Some(line) = self.reader.next_line()? {
             self.hooks.after_read_file();
             if line.bytes.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let line_str = match std::str::from_utf8(line.bytes) {
-                Ok(value) => value,
-                Err(error) if line.is_final_unterminated => {
-                    tracing::warn!(
-                        path = %self.path.display(),
-                        error = %error,
-                        "ignoring truncated final history line"
-                    );
-                    continue;
-                }
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("parse history line in {}", self.path.display()));
-                }
-            };
-            let record: HistoryRecord = match serde_json::from_str(line_str) {
+            let record = match jsonl::parse_record(line.bytes) {
                 Ok(record) => record,
                 Err(error) if line.is_final_unterminated => {
                     tracing::warn!(
@@ -243,11 +218,13 @@ impl ShardCursor {
                 );
             }
             self.last_key = Some(key);
-            if includes(self.shard, line.offset, line.bytes.len(), &record) {
+            if includes(&record)? {
                 // 到达分片首行时只保留记录，立即释放文件和倒读缓冲。
                 return Ok(Some(HeapEntry {
                     record,
                     shard: self.shard,
+                    offset: line.offset,
+                    len: line.bytes.len(),
                     cursor: (line.offset != 0).then_some(self),
                 }));
             }
@@ -273,6 +250,8 @@ impl From<&HistoryRecord> for RecordKey {
 
 struct HeapEntry {
     record: HistoryRecord,
+    offset: u64,
+    len: usize,
     shard: usize,
     cursor: Option<ShardCursor>,
 }
@@ -303,13 +282,23 @@ impl Ord for HeapEntry {
     }
 }
 
-fn searchable_text(record: &HistoryRecord) -> String {
-    [
+fn matches_term(record: &HistoryRecord, term: &memchr::memmem::Finder) -> bool {
+    let fields = [
         record.id.as_str(),
         record.app.as_deref().unwrap_or_default(),
         record.asr.text.as_str(),
         &record.text,
-    ]
-    .join("\n")
-    .to_lowercase()
+    ];
+    // 保留跨字段的换行查询；其他查询跳过重复的原始转写。
+    let fields = if record.asr.text == record.text && !term.needle().contains(&b'\n') {
+        &fields[..3]
+    } else {
+        &fields[..]
+    };
+    fields
+        .iter()
+        .any(|field| term.find(field.as_bytes()).is_some())
+        || term
+            .find(fields.join("\n").to_lowercase().as_bytes())
+            .is_some()
 }

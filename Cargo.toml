@@ -124,8 +124,6 @@ toml = "1.1"
 
 [features]
 default = []
-# Opt-in history search. See docs/architecture.md.
-history-search = []
 # Development-only tools. Do not enable in release builds.
 dev = []
 

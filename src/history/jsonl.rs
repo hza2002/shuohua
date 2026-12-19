@@ -12,36 +12,26 @@ pub(super) fn visit(
     mut visit_record: impl FnMut(HistoryRecord, usize) -> Result<()>,
 ) -> Result<()> {
     let read_error = || format!("read history {}", path.display());
-    let mut visit_line = |line: &str, line_no| {
-        if line.trim().is_empty() {
-            return Ok(());
+    let file = fs::File::open(path).with_context(read_error)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = String::new();
+    for line_no in 1.. {
+        line.clear();
+        if reader.read_line(&mut line).with_context(read_error)? == 0 {
+            break;
         }
-        match serde_json::from_str(line) {
-            Ok(record) => visit_record(record, line_no),
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str(&line) {
+            Ok(record) => visit_record(record, line_no)?,
             Err(error) if !line.ends_with('\n') => {
                 tracing::warn!(path = %path.display(), %error, "ignoring truncated final history line");
-                Ok(())
             }
             Err(error) => {
-                Err(error).with_context(|| format!("parse history line in {}", path.display()))
+                return Err(error)
+                    .with_context(|| format!("parse history line in {}", path.display()));
             }
-        }
-    };
-
-    if cfg!(feature = "history-stream") {
-        let file = fs::File::open(path).with_context(read_error)?;
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
-        let mut line = String::new();
-        let mut line_no = 0;
-        while reader.read_line(&mut line).with_context(read_error)? != 0 {
-            line_no += 1;
-            visit_line(&line, line_no)?;
-            line.clear();
-        }
-    } else {
-        let body = fs::read_to_string(path).with_context(read_error)?;
-        for (index, line) in body.split_inclusive('\n').enumerate() {
-            visit_line(line, index + 1)?;
         }
     }
     Ok(())

@@ -5,11 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-const CHUNK_SIZE: usize = if cfg!(feature = "history-reverse") {
-    16 * 1024
-} else {
-    1024
-};
+const CHUNK_SIZE: usize = 16 * 1024;
 
 pub(super) struct ReverseLine<'a> {
     pub(super) offset: u64,

@@ -965,17 +965,11 @@ fn scan_stable(inner: &mut ServiceInner) -> Result<ScanOutcome> {
 
 fn scan_once(inner: &ServiceInner, before: &FileSetFingerprint) -> Result<Index> {
     let offset = inner.local_offset;
-    let local_only = inner.dirty.is_empty() && *before == inner.observed;
     let previous = match &inner.state {
         IndexState::Ready(index)
         | IndexState::Stale {
             last_valid: index, ..
-        } if index.offset == offset
-            && !matches!(inner.dirty, DirtySet::All)
-            && (local_only || cfg!(feature = "history-incremental")) =>
-        {
-            Some(index)
-        }
+        } if index.offset == offset && !matches!(inner.dirty, DirtySet::All) => Some(index),
         _ => None,
     };
     let mut index = Index {
@@ -1789,18 +1783,11 @@ mod tests {
                 .records,
             3
         );
-        let incremental = cfg!(feature = "history-incremental");
-        assert_eq!(
-            reads.swap(0, Ordering::Relaxed),
-            if incremental { 1 } else { 2 }
-        );
+        assert_eq!(reads.swap(0, Ordering::Relaxed), 1);
 
         fs::remove_file(&june).unwrap();
         assert_eq!(service.stats().total.records, 1);
-        assert_eq!(
-            reads.swap(0, Ordering::Relaxed),
-            if incremental { 0 } else { 1 }
-        );
+        assert_eq!(reads.swap(0, Ordering::Relaxed), 0);
         service.mark_history_watcher_error();
         assert_eq!(service.stats().total.records, 1);
         assert_eq!(reads.swap(0, Ordering::Relaxed), 1);

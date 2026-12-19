@@ -63,8 +63,8 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-      - name: Test opt-in history paths
-        run: cargo test --locked --bin shuo --features history-stream,history-reverse,history-incremental,history-search
+      - name: Test opt-in history search
+        run: cargo test --locked --bin shuo --features history-search
 
       - name: Build and verify distribution artifact
         run: make dist verify-dist

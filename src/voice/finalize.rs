@@ -17,6 +17,14 @@ use crate::voice::capture::SegmentCapture;
 use crate::voice::observer::instant_elapsed_ms;
 use crate::voice::CancelSignal;
 
+/// 同一 session 的收集结果。录音、stop drain 和 finalize 只在事件来源与终止条件上不同。
+pub(super) struct SessionTranscript<'a> {
+    pub segments: &'a mut Vec<SegmentCapture>,
+    pub final_text: &'a mut Option<String>,
+    pub partial_text: &'a mut String,
+    pub pending_overlay_segments: &'a mut usize,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct TranscriptDisplay {
     segments: Vec<String>,
@@ -44,6 +52,66 @@ impl TranscriptDisplay {
 
     pub(crate) fn set_partial(&mut self, text: String) {
         self.partial = text;
+    }
+
+    // send_last 之后仍可能有 Partial 和 Segment，沿用录音期间的快照和上屏规则。
+    pub(super) fn apply(
+        &mut self,
+        event: AsrEvent,
+        current: SessionTranscript<'_>,
+        started: Instant,
+        state: &StateStore,
+        recording_id: &str,
+        overlay: Option<&OverlayHandle>,
+    ) -> Result<(), HistoryError> {
+        let command = match event {
+            AsrEvent::Final { text } => {
+                *current.final_text = Some(text.clone());
+                current.partial_text.clear();
+                let segments = *current.pending_overlay_segments;
+                self.replace_recent_segments(segments, text.clone());
+                *current.pending_overlay_segments = 1;
+                OverlayCmd::ReplaceRecentSegments { segments, text }
+            }
+            // seq 由 trace 保留，展示按 provider 的到达顺序更新。
+            AsrEvent::Partial { text, seq: _seq } => {
+                *current.partial_text = text.clone();
+                self.set_partial(text.clone());
+                state.partial(recording_id.to_string(), text.clone());
+                OverlayCmd::SetText {
+                    text,
+                    kind: TextKind::Partial,
+                }
+            }
+            AsrEvent::Segment {
+                text,
+                started_at,
+                ended_at,
+            } => {
+                current.partial_text.clear();
+                state.segment(recording_id.to_string(), text.clone());
+                self.append_segment(text.clone());
+                *current.pending_overlay_segments += 1;
+                current.segments.push(SegmentCapture {
+                    text: text.clone(),
+                    started_at,
+                    ended_at,
+                });
+                OverlayCmd::AppendSegment { text }
+            }
+            AsrEvent::Error { err } => {
+                return Err(HistoryError {
+                    kind: "asr_error".to_string(),
+                    msg: err.to_string(),
+                })
+            }
+            AsrEvent::Done => return Ok(()),
+        };
+        if let Some(overlay) = overlay {
+            overlay.send(command);
+        }
+        emit_stats(self, started, state, recording_id, overlay);
+        Ok(())
     }
 
     pub(crate) fn words(&self) -> u32 {
@@ -93,24 +161,23 @@ pub(crate) async fn finalize_provider_session(
     tokio::pin!(timeout);
     let send_last = session.send_pcm(&[], true);
     tokio::pin!(send_last);
+    let timeout_error = |pending_segments: usize, final_seen: bool| {
+        tracing::warn!(
+            recording_id,
+            timeout_ms = finalize_timeout_ms,
+            pending_segments,
+            final_seen,
+            "ASR finalize timed out"
+        );
+        HistoryError {
+            kind: "asr_timeout".to_string(),
+            msg: "timeout waiting final".to_string(),
+        }
+    };
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => {
-            return Ok(FinalizeOutcome::Canceled);
-        }
-        _ = &mut timeout => {
-            tracing::warn!(
-                recording_id,
-                timeout_ms = finalize_timeout_ms,
-                pending_segments = pending_segments.len(),
-                final_seen = session_final_text.is_some(),
-                "ASR finalize timed out"
-            );
-            return Err(HistoryError {
-                kind: "asr_timeout".to_string(),
-                msg: "timeout waiting final".to_string(),
-            });
-        }
+        _ = cancel.cancelled() => return Ok(FinalizeOutcome::Canceled),
+        _ = &mut timeout => return Err(timeout_error(pending_segments.len(), session_final_text.is_some())),
         result = &mut send_last => {
             if let Err(e) = result {
                 return Err(HistoryError {
@@ -122,136 +189,41 @@ pub(crate) async fn finalize_provider_session(
     }
 
     loop {
-        tokio::select! {
+        let event = tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
-                return Ok(FinalizeOutcome::Canceled);
-            }
-            _ = &mut timeout => {
-                tracing::warn!(
-                    recording_id,
-                    timeout_ms = finalize_timeout_ms,
-                    pending_segments = pending_segments.len(),
-                    final_seen = session_final_text.is_some(),
-                    "ASR finalize timed out"
-                );
-                return Err(HistoryError {
-                    kind: "asr_timeout".to_string(),
-                    msg: "timeout waiting final".to_string(),
-                });
-            }
-            ev = events.recv() => {
-                match ev {
-                    None => {
-                        return Err(HistoryError {
-                            kind: "asr_stream_closed".to_string(),
-                            msg: "ASR event stream closed before Done".to_string(),
-                        });
-                    }
-                    Some(AsrEvent::Final { text }) => {
-                        observed_events.push((
-                            instant_elapsed_ms(recording_started_instant),
-                            AsrEvent::Final { text: text.clone() },
-                        ));
-                        *session_final_text = Some(text.clone());
-                        session_partial_text.clear();
-                        transcript.replace_recent_segments(*pending_overlay_segments, text.clone());
-                        if let Some(overlay) = overlay {
-                            overlay.send(OverlayCmd::ReplaceRecentSegments {
-                                segments: *pending_overlay_segments,
-                                text,
-                            });
-                        }
-                        *pending_overlay_segments = 1;
-                        emit_stats(
-                            transcript,
-                            recording_started_instant,
-                            state,
-                            recording_id,
-                            overlay,
-                        );
-                    }
-                    Some(AsrEvent::Done) => {
-                        observed_events.push((
-                            instant_elapsed_ms(recording_started_instant),
-                            AsrEvent::Done,
-                        ));
-                        return Ok(FinalizeOutcome::Done);
-                    }
-                    Some(AsrEvent::Segment { text, started_at, ended_at }) => {
-                        observed_events.push((
-                            instant_elapsed_ms(recording_started_instant),
-                            AsrEvent::Segment {
-                                text: text.clone(),
-                                started_at,
-                                ended_at,
-                            },
-                        ));
-                        session_partial_text.clear();
-                        state.segment(recording_id.to_string(), text.clone());
-                        // finalize 阶段拿到的 definite segment 也要喂 overlay，
-                        // 否则 Doubao 在 is_last 之后才"升级"出来的尾段全丢。
-                        if let Some(overlay) = overlay {
-                            overlay.send(OverlayCmd::AppendSegment { text: text.clone() });
-                        }
-                        transcript.append_segment(text.clone());
-                        emit_stats(
-                            transcript,
-                            recording_started_instant,
-                            state,
-                            recording_id,
-                            overlay,
-                        );
-                        *pending_overlay_segments += 1;
-                        pending_segments.push(SegmentCapture {
-                            text,
-                            started_at,
-                            ended_at,
-                        });
-                    }
-                    Some(AsrEvent::Partial { text, seq }) => {
-                        observed_events.push((
-                            instant_elapsed_ms(recording_started_instant),
-                            AsrEvent::Partial {
-                                text: text.clone(),
-                                seq,
-                            },
-                        ));
-                        // finalize 阶段 partial 也要喂 overlay：跟录音中
-                        // handle_asr_event 对齐，保证 stop 后 ASR 还有输出时逐字流式
-                        // 可见（LLM 提交兜底是安全网，主力就是这里）。
-                        *session_partial_text = text.clone();
-                        transcript.set_partial(text.clone());
-                        state.partial(recording_id.to_string(), text.clone());
-                        if let Some(overlay) = overlay {
-                            overlay.send(OverlayCmd::SetText {
-                                text,
-                                kind: TextKind::Partial,
-                            });
-                        }
-                        emit_stats(
-                            transcript,
-                            recording_started_instant,
-                            state,
-                            recording_id,
-                            overlay,
-                        );
-                    }
-                    Some(AsrEvent::Error { err }) => {
-                        tracing::error!(recording_id = %recording_id, error = %err, "ASR event error during final");
-                        observed_events.push((
-                            instant_elapsed_ms(recording_started_instant),
-                            AsrEvent::Error { err: err.clone() },
-                        ));
-                        let error = HistoryError {
-                            kind: "asr_error".to_string(),
-                            msg: err.to_string(),
-                        };
-                        *terminal_error = Some(error.clone());
-                        return Err(error);
-                    }
-                }
-            }
+            _ = cancel.cancelled() => return Ok(FinalizeOutcome::Canceled),
+            _ = &mut timeout => return Err(timeout_error(pending_segments.len(), session_final_text.is_some())),
+            event = events.recv() => event,
+        };
+        let Some(event) = event else {
+            return Err(HistoryError {
+                kind: "asr_stream_closed".to_string(),
+                msg: "ASR event stream closed before Done".to_string(),
+            });
+        };
+        if let AsrEvent::Error { err } = &event {
+            tracing::error!(recording_id = %recording_id, error = %err, "ASR event error during final");
+        }
+        observed_events.push((instant_elapsed_ms(recording_started_instant), event.clone()));
+        if matches!(event, AsrEvent::Done) {
+            return Ok(FinalizeOutcome::Done);
+        }
+        let current = SessionTranscript {
+            segments: pending_segments,
+            final_text: session_final_text,
+            partial_text: session_partial_text,
+            pending_overlay_segments,
+        };
+        if let Err(error) = transcript.apply(
+            event,
+            current,
+            recording_started_instant,
+            state,
+            recording_id,
+            overlay,
+        ) {
+            *terminal_error = Some(error.clone());
+            return Err(error);
         }
     }
 }

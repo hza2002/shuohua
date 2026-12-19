@@ -13,7 +13,7 @@ use crate::post;
 use crate::state::{SessionMeta, SessionPhase as UiSessionPhase, StateStore};
 use crate::voice::capture::{samples_to_ms, SegmentCapture, SessionCapture};
 use crate::voice::finalize::{
-    emit_stats, finalize_provider_session, FinalizeOutcome, TranscriptDisplay,
+    emit_stats, finalize_provider_session, FinalizeOutcome, SessionTranscript, TranscriptDisplay,
 };
 use crate::voice::meter::MeterCollector;
 use crate::voice::observer::{
@@ -1396,23 +1396,22 @@ async fn run_with_capture_stream(
     let mut stop_requested = false;
     let mut cancel_requested = false;
     let mut terminal_error = None;
-    let mut meter = MeterCollector::new();
-    let mut capture_diag = CaptureDiagnostics::default();
+    let mut monitor = CaptureMonitor {
+        params: &params,
+        recording_id: &recording_id,
+        started: recording_started_instant,
+        mode,
+        trace: &mut trace,
+        meter: MeterCollector::new(),
+        diagnostics: CaptureDiagnostics::default(),
+    };
     let mut queued_idle_pcm = Vec::new();
 
     if active && !startup_pcm.is_empty() {
         match session.as_mut() {
             Some(active_session) => {
                 for samples in startup_pcm {
-                    capture_diag.observe(
-                        &samples,
-                        recording_started_instant,
-                        &recording_id,
-                        mode,
-                        params.preprocess.backend,
-                    );
-                    observe_pcm(&mut trace, &samples);
-                    emit_meters(&params, &recording_id, &mut meter, &samples);
+                    monitor.observe_pcm(&samples);
                     if !first_audio_seen && frame_has_signal(&samples) {
                         first_audio_seen = true;
                     }
@@ -1472,15 +1471,7 @@ async fn run_with_capture_stream(
                                 break 'active;
                             }
                             Ok(Some(samples)) => {
-                                capture_diag.observe(
-                                    &samples,
-                                    recording_started_instant,
-                                    &recording_id,
-                                    mode,
-                                    params.preprocess.backend,
-                                );
-                                observe_pcm(&mut trace, &samples);
-                                emit_meters(&params, &recording_id, &mut meter, &samples);
+                                monitor.observe_pcm(&samples);
                                 if !first_audio_seen && frame_has_signal(&samples) {
                                     first_audio_seen = true;
                                 }
@@ -1509,7 +1500,7 @@ async fn run_with_capture_stream(
                                 if let Some(vad) = vad_pause.as_mut() {
                                     use crate::voice::vad::{VadFrame, VadTransition};
                                     for frame in vad.detector.accept(&samples) {
-                                        meter.observe_vad(
+                                        monitor.meter.observe_vad(
                                             frame.probability,
                                             matches!(frame.frame, VadFrame::Speech),
                                         );
@@ -1550,7 +1541,7 @@ async fn run_with_capture_stream(
                             let _ = active_session.close().await;
                         }
                         discard_retained_audio(&recording_id, &mut rec).await;
-                        observe_finish(&mut trace, "no_audio", total_audio_samples);
+                        observe_finish(monitor.trace, "no_audio", total_audio_samples);
                         params.state.set_error(Some(recording_id));
                         send_error_overlay(&params, crate::t!("error.no_audio"));
                         return None;
@@ -1562,7 +1553,7 @@ async fn run_with_capture_stream(
                                 break 'recording;
                             }
                             Some(AsrEvent::Done) => {
-                                observe_asr_event(&mut trace, recording_started_instant, &AsrEvent::Done);
+                                observe_asr_event(monitor.trace, recording_started_instant, &AsrEvent::Done);
                                 // Provider 主动结束当前 session：不再向同一个 session 发 is_last，
                                 // 也不能再等第二个 Done。VadPause 同时进入 Idle 等下一段 speech。
                                 provider_done = true;
@@ -1572,15 +1563,7 @@ async fn run_with_capture_stream(
                                 break 'active;
                             }
                             Some(event) => {
-                                if let Some(error) = handle_asr_event(
-                                    event,
-                                    &mut current,
-                                    &params,
-                                    &recording_id,
-                                    recording_started_instant,
-                                    &mut trace,
-                                    &mut transcript,
-                                ) {
+                                if let Err(error) = monitor.handle_asr_event(event, &mut current, &mut transcript) {
                                     terminal_error = Some(error);
                                     break 'recording;
                                 }
@@ -1610,23 +1593,18 @@ async fn run_with_capture_stream(
                     vad_pause.as_mut(),
                     &mut total_audio_samples,
                     &mut last_sent_sample,
-                    params.stop_delay_ms,
                     control.cancel_signal(),
-                    &mut cancel_requested,
-                    &mut meter,
-                    &recording_id,
-                    &mut trace,
+                    &mut monitor,
                     &mut transcript,
-                    &params,
-                    recording_started_instant,
-                    &mut capture_diag,
-                    mode,
                 )
                 .await
                 {
                     Ok(StopDrainOutcome::FinalizeRequired) => {}
                     Ok(StopDrainOutcome::ProviderDone) => provider_done = true,
-                    Ok(StopDrainOutcome::Canceled) => break 'recording,
+                    Ok(StopDrainOutcome::Canceled) => {
+                        cancel_requested = true;
+                        break 'recording;
+                    }
                     Err(error) => {
                         terminal_error = Some(error);
                         break 'recording;
@@ -1637,7 +1615,7 @@ async fn run_with_capture_stream(
             let mut pending_idle_pcm = Vec::new();
             if !provider_done {
                 observe_session(
-                    &mut trace,
+                    monitor.trace,
                     SessionPhase::FinalizeStart {
                         index: session_index,
                         t_ms: instant_elapsed_ms(recording_started_instant),
@@ -1656,13 +1634,7 @@ async fn run_with_capture_stream(
                 let mut finalize_events = Vec::new();
                 let drain = drain_capture_while(
                     &mut rec,
-                    &mut capture_diag,
-                    &mut trace,
-                    &params,
-                    &recording_id,
-                    &mut meter,
-                    recording_started_instant,
-                    mode,
+                    &mut monitor,
                     None,
                     finalize_provider_session(
                         active_session,
@@ -1684,7 +1656,7 @@ async fn run_with_capture_stream(
                 )
                 .await;
                 for (t_ms, event) in &finalize_events {
-                    observe_asr_event_at(&mut trace, *t_ms, event);
+                    observe_asr_event_at(monitor.trace, *t_ms, event);
                 }
                 debug_assert!(drain.interrupted.is_none());
                 if drain.capture_eof {
@@ -1710,19 +1682,8 @@ async fn run_with_capture_stream(
                 }
             }
             if let Some(active_session) = session.take() {
-                let drain = drain_capture_while(
-                    &mut rec,
-                    &mut capture_diag,
-                    &mut trace,
-                    &params,
-                    &recording_id,
-                    &mut meter,
-                    recording_started_instant,
-                    mode,
-                    None,
-                    active_session.close(),
-                )
-                .await;
+                let drain =
+                    drain_capture_while(&mut rec, &mut monitor, None, active_session.close()).await;
                 debug_assert!(drain.interrupted.is_none());
                 if drain.capture_eof {
                     stop_requested = true;
@@ -1739,7 +1700,7 @@ async fn run_with_capture_stream(
             let session_start_ms = samples_to_ms(current.start_sample);
             let session_end_ms = samples_to_ms(current.start_sample + current.audio_samples);
             observe_session(
-                &mut trace,
+                monitor.trace,
                 SessionPhase::Done {
                     index: session_index,
                     start_ms: session_start_ms,
@@ -1798,7 +1759,7 @@ async fn run_with_capture_stream(
                     });
                     break 'recording;
                 };
-                speech_start = consume_pending_idle_pcm(&queued, vad, &mut meter);
+                speech_start = consume_pending_idle_pcm(&queued, vad, &mut monitor.meter);
             }
             'idle: loop {
                 if speech_start.is_some() {
@@ -1821,15 +1782,7 @@ async fn run_with_capture_stream(
                                 break 'idle;
                             }
                             Ok(Some(samples)) => {
-                                capture_diag.observe(
-                                    &samples,
-                                    recording_started_instant,
-                                    &recording_id,
-                                    mode,
-                                    params.preprocess.backend,
-                                );
-                                observe_pcm(&mut trace, &samples);
-                                emit_meters(&params, &recording_id, &mut meter, &samples);
+                                monitor.observe_pcm(&samples);
                                 let Some(vad) = vad_pause.as_mut() else {
                                     terminal_error = Some(HistoryError {
                                         kind: "vad_state".to_string(),
@@ -1840,7 +1793,7 @@ async fn run_with_capture_stream(
                                 vad.push_idle_pcm(&samples);
                                 use crate::voice::vad::{VadFrame, VadTransition};
                                 for frame in vad.detector.accept(&samples) {
-                                    meter.observe_vad(
+                                    monitor.meter.observe_vad(
                                         frame.probability,
                                         matches!(frame.frame, VadFrame::Speech),
                                     );
@@ -1929,13 +1882,7 @@ async fn run_with_capture_stream(
             );
             let drain = drain_capture_while(
                 &mut rec,
-                &mut capture_diag,
-                &mut trace,
-                &params,
-                &recording_id,
-                &mut meter,
-                recording_started_instant,
-                mode,
+                &mut monitor,
                 Some(&control),
                 open_resume_session(
                     &recording_id,
@@ -1987,7 +1934,7 @@ async fn run_with_capture_stream(
                     });
                     break 'recording;
                 };
-                let _ = consume_pending_idle_pcm(&drain.drained_pcm, vad, &mut meter);
+                let _ = consume_pending_idle_pcm(&drain.drained_pcm, vad, &mut monitor.meter);
             }
             let (new_session, new_events) = match drain.output {
                 Ok(Some(opened)) => {
@@ -2016,7 +1963,7 @@ async fn run_with_capture_stream(
                         break 'recording;
                     }
                     observe_session(
-                        &mut trace,
+                        monitor.trace,
                         SessionPhase::OpenError {
                             index: next_index,
                             t_ms: instant_elapsed_ms(recording_started_instant),
@@ -2045,9 +1992,9 @@ async fn run_with_capture_stream(
             session = Some(new_session);
             events = Some(new_events);
             session_index = next_index;
-            observe_provider_opened(&mut trace, recording_started_instant);
+            observe_provider_opened(monitor.trace, recording_started_instant);
             observe_session(
-                &mut trace,
+                monitor.trace,
                 SessionPhase::Start {
                     index: session_index,
                     start_ms: samples_to_ms(send_start),
@@ -2120,13 +2067,7 @@ async fn run_with_capture_stream(
                 );
                 let drain = drain_capture_while(
                     &mut rec,
-                    &mut capture_diag,
-                    &mut trace,
-                    &params,
-                    &recording_id,
-                    &mut meter,
-                    recording_started_instant,
-                    mode,
+                    &mut monitor,
                     Some(&control),
                     send_pcm_chunk(active_session, &replay.samples, &mut total_audio_samples),
                 )
@@ -2181,7 +2122,7 @@ async fn run_with_capture_stream(
                         });
                         break 'recording;
                     };
-                    let _ = consume_pending_idle_pcm(&drain.drained_pcm, vad, &mut meter);
+                    let _ = consume_pending_idle_pcm(&drain.drained_pcm, vad, &mut monitor.meter);
                     let Some(active_session) = session.as_mut() else {
                         break 'recording;
                     };
@@ -2259,7 +2200,9 @@ async fn run_with_capture_stream(
     if let Some(active_session) = session.take() {
         let _ = active_session.close().await;
     }
-    capture_diag.log_summary(&recording_id, mode, params.preprocess.backend);
+    monitor
+        .diagnostics
+        .log_summary(&recording_id, mode, params.preprocess.backend);
     // 取消时音频留存跟随「是否有内容」：有内容（可能误触）保留以便用户从 TUI
     // 找回，无内容则丢弃避免孤儿音频文件。正常完成 / terminal error 照常 finalize。
     // resume 录音只有音频没新文本时算无内容——与 finish 的 history 判定同源。
@@ -2290,16 +2233,9 @@ fn should_enter_idle(mode: RecordingMode, stop_requested: bool, pause_requested:
     mode == RecordingMode::VadPause && !stop_requested && pause_requested
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn drain_capture_while<F, T>(
     rec: &mut CaptureStream,
-    capture_diag: &mut CaptureDiagnostics,
-    trace: &mut RecordingObserver,
-    params: &SessionParams,
-    recording_id: &str,
-    meter: &mut MeterCollector,
-    recording_started_instant: Instant,
-    mode: RecordingMode,
+    monitor: &mut CaptureMonitor<'_>,
     control: Option<&SessionControl>,
     future: F,
 ) -> CaptureDrain<T>
@@ -2330,15 +2266,7 @@ where
             pcm = rec.recv(), if !capture_eof && capture_error.is_none() && interrupted.is_none() => {
                 match pcm {
                     Ok(Some(samples)) => {
-                        capture_diag.observe(
-                            &samples,
-                            recording_started_instant,
-                            recording_id,
-                            mode,
-                            params.preprocess.backend,
-                        );
-                        observe_pcm(trace, &samples);
-                        emit_meters(params, recording_id, meter, &samples);
+                        monitor.observe_pcm(&samples);
                         drained_pcm.push(samples);
                     }
                     Ok(None) => {
@@ -2383,89 +2311,59 @@ fn consume_pending_idle_pcm(
     speech_start
 }
 
-fn handle_asr_event(
-    event: AsrEvent,
-    current: &mut CurrentSessionCapture,
-    params: &SessionParams,
-    recording_id: &str,
-    recording_started_instant: Instant,
-    trace: &mut RecordingObserver,
-    transcript: &mut TranscriptDisplay,
-) -> Option<HistoryError> {
-    observe_asr_event(trace, recording_started_instant, &event);
-    match event {
-        AsrEvent::Final { text } => {
-            current.final_text = Some(text.clone());
-            current.partial_text.clear();
-            transcript.replace_recent_segments(current.pending_overlay_segments, text.clone());
-            overlay_send(
-                params,
-                OverlayCmd::ReplaceRecentSegments {
-                    segments: current.pending_overlay_segments,
-                    text,
-                },
-            );
-            current.pending_overlay_segments = 1;
-            emit_stats(
-                transcript,
-                recording_started_instant,
-                &params.state,
-                recording_id,
-                params.overlay.as_ref(),
-            );
+/// 启动缓冲、Active、Idle 和 drain 都按同一顺序更新诊断、trace 与音量表。
+struct CaptureMonitor<'a> {
+    params: &'a SessionParams,
+    recording_id: &'a str,
+    started: Instant,
+    mode: RecordingMode,
+    trace: &'a mut RecordingObserver,
+    meter: MeterCollector,
+    diagnostics: CaptureDiagnostics,
+}
+
+impl CaptureMonitor<'_> {
+    fn observe_pcm(&mut self, samples: &[i16]) {
+        self.diagnostics.observe(
+            samples,
+            self.started,
+            self.recording_id,
+            self.mode,
+            self.params.preprocess.backend,
+        );
+        observe_pcm(self.trace, samples);
+        for meter in self.meter.accept(samples) {
+            overlay_send(self.params, OverlayCmd::SetLevel { rms: meter.rms });
+            self.params
+                .state
+                .audio_meter(self.recording_id.to_string(), meter);
         }
-        AsrEvent::Partial { text, .. } => {
-            current.partial_text = text.clone();
-            transcript.set_partial(text.clone());
-            params.state.partial(recording_id.to_string(), text.clone());
-            overlay_send(
-                params,
-                OverlayCmd::SetText {
-                    text,
-                    kind: TextKind::Partial,
-                },
-            );
-            emit_stats(
-                transcript,
-                recording_started_instant,
-                &params.state,
-                recording_id,
-                params.overlay.as_ref(),
-            );
-        }
-        AsrEvent::Segment {
-            text,
-            started_at,
-            ended_at,
-        } => {
-            current.partial_text.clear();
-            params.state.segment(recording_id.to_string(), text.clone());
-            overlay_send(params, OverlayCmd::AppendSegment { text: text.clone() });
-            transcript.append_segment(text.clone());
-            emit_stats(
-                transcript,
-                recording_started_instant,
-                &params.state,
-                recording_id,
-                params.overlay.as_ref(),
-            );
-            current.pending_overlay_segments += 1;
-            current.segments.push(SegmentCapture {
-                text,
-                started_at,
-                ended_at,
-            });
-        }
-        AsrEvent::Error { err } => {
-            tracing::error!(recording_id, error = %err, "ASR event error");
-            return Some(HistoryError {
-                kind: "asr_error".to_string(),
-                msg: err.to_string(),
-            });
-        }
-        AsrEvent::Done => {}
     }
-    None
+
+    fn handle_asr_event(
+        &mut self,
+        event: AsrEvent,
+        current: &mut CurrentSessionCapture,
+        transcript: &mut TranscriptDisplay,
+    ) -> Result<(), HistoryError> {
+        observe_asr_event(self.trace, self.started, &event);
+        if let AsrEvent::Error { err } = &event {
+            tracing::error!(recording_id = self.recording_id, error = %err, "ASR event error");
+        }
+        transcript.apply(
+            event,
+            SessionTranscript {
+                segments: &mut current.segments,
+                final_text: &mut current.final_text,
+                partial_text: &mut current.partial_text,
+                pending_overlay_segments: &mut current.pending_overlay_segments,
+            },
+            self.started,
+            &self.params.state,
+            self.recording_id,
+            self.params.overlay.as_ref(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2484,39 +2382,22 @@ async fn drain_stop_audio(
     mut vad_pause: Option<&mut VadPauseState>,
     total_audio_samples: &mut u64,
     last_sent_sample: &mut u64,
-    stop_delay_ms: u32,
     cancel: CancelSignal<'_>,
-    cancel_requested: &mut bool,
-    meter: &mut MeterCollector,
-    recording_id: &str,
-    trace: &mut RecordingObserver,
+    monitor: &mut CaptureMonitor<'_>,
     transcript: &mut TranscriptDisplay,
-    params: &SessionParams,
-    recording_started_instant: Instant,
-    capture_diag: &mut CaptureDiagnostics,
-    mode: RecordingMode,
 ) -> Result<StopDrainOutcome, HistoryError> {
-    let drain_until = Instant::now() + Duration::from_millis(stop_delay_ms as u64);
+    let drain_until = Instant::now() + Duration::from_millis(monitor.params.stop_delay_ms as u64);
     while Instant::now() < drain_until {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                *cancel_requested = true;
                 return Ok(StopDrainOutcome::Canceled);
             }
             _ = sleep_until(TokioInstant::from_std(drain_until)) => break,
             pcm = rec.recv() => {
                 match pcm {
                     Ok(Some(samples)) => {
-                        capture_diag.observe(
-                            &samples,
-                            recording_started_instant,
-                            recording_id,
-                            mode,
-                            params.preprocess.backend,
-                        );
-                        observe_pcm(trace, &samples);
-                        emit_meters(params, recording_id, meter, &samples);
+                        monitor.observe_pcm(&samples);
                         send_pcm_chunk(session, &samples, total_audio_samples).await?;
                         current.record_sent_samples(samples.len() as u64);
                         *last_sent_sample = if let Some(vad) = vad_pause.as_mut() {
@@ -2533,23 +2414,13 @@ async fn drain_stop_audio(
                 match event {
                     None => return Err(asr_stream_closed_error()),
                     Some(AsrEvent::Done) => {
-                        observe_asr_event(trace, recording_started_instant, &AsrEvent::Done);
+                        observe_asr_event(monitor.trace, monitor.started, &AsrEvent::Done);
                         rec.stop();
                         while rec.try_recv().map_err(capture_error)?.is_some() {}
                         return Ok(StopDrainOutcome::ProviderDone);
                     }
                     Some(event) => {
-                        if let Some(error) = handle_asr_event(
-                            event,
-                            current,
-                            params,
-                            recording_id,
-                            recording_started_instant,
-                            trace,
-                            transcript,
-                        ) {
-                            return Err(error);
-                        }
+                        monitor.handle_asr_event(event, current, transcript)?;
                     }
                 }
             }
@@ -2565,7 +2436,7 @@ async fn drain_stop_audio(
         Ok(result) => result.map_err(capture_error)?,
         Err(_) => {
             tracing::warn!(
-                recording_id,
+                recording_id = monitor.recording_id,
                 timeout_ms = STOP_RESIDUAL_DRAIN_TIMEOUT_MS,
                 "stop residual drain timed out; continuing to finalize"
             );
@@ -2573,15 +2444,7 @@ async fn drain_stop_audio(
         }
     };
     for samples in drained {
-        capture_diag.observe(
-            &samples,
-            recording_started_instant,
-            recording_id,
-            mode,
-            params.preprocess.backend,
-        );
-        observe_pcm(trace, &samples);
-        emit_meters(params, recording_id, meter, &samples);
+        monitor.observe_pcm(&samples);
         send_pcm_chunk(session, &samples, total_audio_samples).await?;
         current.record_sent_samples(samples.len() as u64);
         *last_sent_sample = if let Some(vad) = vad_pause.as_mut() {
@@ -2747,18 +2610,6 @@ fn pcm_peak_abs(samples: &[i16]) -> u16 {
         .map(|sample| sample.unsigned_abs())
         .max()
         .unwrap_or(0)
-}
-
-fn emit_meters(
-    params: &SessionParams,
-    recording_id: &str,
-    collector: &mut MeterCollector,
-    samples: &[i16],
-) {
-    for meter in collector.accept(samples) {
-        overlay_send(params, OverlayCmd::SetLevel { rms: meter.rms });
-        params.state.audio_meter(recording_id.to_string(), meter);
-    }
 }
 
 fn emit_session_meta(

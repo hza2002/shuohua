@@ -68,7 +68,7 @@ daemon 启动只创建 `HistoryService` 和目录 watcher，随后绑定 IPC 并
 
 Watcher 只负责创建 history 目录、监听目录并 mark dirty；callback 不 parse JSONL。实际 reconcile 在 request time 执行：读取前取 metadata fingerprint，bounded scan/read，读取后复查 file set fingerprint，一致才接受；不一致 retry once。fingerprint 是跨平台 metadata identity/change marker（macOS/Linux 用 dev/ino/ctime/mtime/len；其他平台可降级），正常路径不做 content hash。
 
-`HistoryService` 的 append/page/stats/analytics/delete 共用一把操作锁。默认分页持锁核对索引、读取记录并复查文件集指纹。服务释放锁后再发布事件，避免订阅方重入时死锁。
+`HistoryService` 的 append/page/stats/analytics/delete 共用一把操作锁。默认分页持锁核对索引、读取记录并复查文件集指纹。服务释放锁后再发布事件，避免订阅方重入时死锁。请求途中发现的外部变更，即使随后请求失败也会通知订阅方。同一请求内连续的 `history_changed` 合并为一次。
 
 External edits 语义是 eventually consistent：watcher 事件或下一次 request-time fingerprint 会修复 missed event；和任意 concurrent external writer 不承诺 linearizable。批量编辑 history JSONL 时建议先停 daemon。
 
@@ -80,7 +80,7 @@ External edits 语义是 eventually consistent：watcher 事件或下一次 requ
 - `history-reverse` 把分页和搜索的倒读块从 1 KiB 增至 16 KiB。两种模式都按字节查找换行符，跨块长行以倍增方式拼接，整行读完才校验 UTF-8。每个活跃的分片游标复用自己的缓冲区，归并时读完分片就释放文件和缓冲区。
 - `history-incremental` 将分片复用范围扩展到外部编辑。时区偏移变化或 watcher 报错后下一次重建强制全扫。统计缓存只含指纹和小时统计，不保存原文。
 - `history-search` 让带 `query` 的请求先取搜索锁，再取操作锁。仅首次全文扫描释放操作锁，归档和续写可以继续。扫描前后都在操作锁内检查文件集指纹，变化或读取失败时丢弃首轮结果，持操作锁重试一次。搜索之间仍串行，无关键词的分页保持原有锁范围。
-  无分页游标的全文搜索会尝试缓存小写检索文本、行位置和统计，按行估算的内存预算为 32 MiB。超过预算的文件集继续扫描，直到文件集变化。搜索缓存仅在文件集指纹一致时复用，不随追加增量更新。单删、批删、监听异常或分片指纹变化会释放已有缓存。相同指纹的重复通知保留检索索引。正在搜索的请求可以暂时持有旧数据，复查失败后丢弃。缓存不写入磁盘。
+  无分页游标的全文搜索会尝试缓存小写检索文本、行位置和统计，按行估算的内存预算为 32 MiB。超过预算的文件集继续扫描，直到文件集变化。搜索缓存仅在文件集指纹一致时复用，不随追加增量更新。单删、批删、监听异常或分片指纹变化会释放已有缓存。相同指纹的重复通知保留检索索引。正在搜索的请求可以暂时持有旧数据，复查失败或期间缓存被清除时不得重新放回。缓存不写入磁盘。
 
 **跨平台**：AppKit/core-graphics/objc2 依赖只挂 macOS target。真做 Linux/Windows 时补各平台 sibling（`_darwin.rs` / `overlay/<platform>/`），在此之前不提前扩大 trait 面。
 

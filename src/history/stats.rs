@@ -136,6 +136,9 @@ pub struct HistoryService {
 struct ServiceInner {
     #[cfg(feature = "history-search")]
     search_index: Option<page::SearchIndex>,
+    // search_gate 保证同一时间至多有一次锁外检索。
+    #[cfg(feature = "history-search")]
+    search_invalidated: bool,
     dir: PathBuf,
     local_offset: UtcOffset,
     state: IndexState,
@@ -153,6 +156,7 @@ impl ServiceInner {
         #[cfg(feature = "history-search")]
         {
             self.search_index = None;
+            self.search_invalidated = true;
         }
     }
 }
@@ -315,6 +319,8 @@ impl HistoryService {
             inner: Arc::new(Mutex::new(ServiceInner {
                 #[cfg(feature = "history-search")]
                 search_index: None,
+                #[cfg(feature = "history-search")]
+                search_invalidated: false,
                 dir,
                 local_offset,
                 state: IndexState::Uninitialized,
@@ -358,11 +364,10 @@ impl HistoryService {
     }
 
     pub fn stats(&self) -> HistoryStatsSnapshot {
-        let mut events = Vec::new();
-        let snapshot = {
+        self.with_events(|events| {
             let mut inner = self.inner.lock().expect("history service lock poisoned");
             let offset = inner.local_offset;
-            match ensure_index(&mut inner, &mut events) {
+            match ensure_index(&mut inner, events) {
                 Ok(IndexView::Ready(index)) => {
                     stats_snapshot(index, offset, HistoryStatsStatus::Ready, None)
                 }
@@ -384,17 +389,14 @@ impl HistoryService {
                     error: Some(error.to_string()),
                 },
             }
-        };
-        self.publish(events);
-        snapshot
+        })
     }
 
     pub fn analytics(&self, query: AnalyticsQuery) -> Result<AnalyticsSnapshot> {
-        let mut events = Vec::new();
-        let snapshot = {
+        self.with_events(|events| {
             let mut inner = self.inner.lock().expect("history service lock poisoned");
             let offset = inner.local_offset;
-            let view = ensure_index(&mut inner, &mut events)?;
+            let view = ensure_index(&mut inner, events)?;
             match view {
                 IndexView::Ready(index) => {
                     analytics_snapshot(index, query, offset, HistoryStatsStatus::Ready, None)
@@ -414,9 +416,7 @@ impl HistoryService {
                     })
                 }
             }
-        };
-        self.publish(events);
-        snapshot
+        })
     }
 
     pub fn audio(&self, id: &str) -> Result<AudioAssetInfo> {
@@ -439,37 +439,37 @@ impl HistoryService {
     }
 
     pub fn delete(&self, id: &str) -> Result<DeleteResult> {
-        let mut events = Vec::new();
-        let (record_deleted, audio_dir, deleter) = {
-            let mut inner = self.inner.lock().expect("history service lock poisoned");
-            reconcile_if_initialized(&mut inner, &mut events)?;
-            let audio_dir = assets::audio_dir_for_history_dir(&inner.dir);
-            assets::preflight_history_delete_audio_in_dir(&audio_dir, id)?;
-            let hooks = inner.hooks.clone();
-            inner.clear_search_cache();
-            let outcome =
-                store::delete_record_in_dir(&inner.dir, id, inner.local_offset, move || {
-                    hooks.before_history_delete_rename();
-                })?;
-            if outcome.deleted {
-                let scan = scan_stable(&inner)?;
-                apply_scan_outcome(&mut inner, scan);
-                events.push(HistoryEvent::Changed);
-            }
-            (outcome.deleted, audio_dir, inner.deleter.clone())
-        };
+        self.with_events(|events| {
+            let (record_deleted, audio_dir, deleter) = {
+                let mut inner = self.inner.lock().expect("history service lock poisoned");
+                reconcile_if_initialized(&mut inner, events)?;
+                let audio_dir = assets::audio_dir_for_history_dir(&inner.dir);
+                assets::preflight_history_delete_audio_in_dir(&audio_dir, id)?;
+                let hooks = inner.hooks.clone();
+                inner.clear_search_cache();
+                let outcome =
+                    store::delete_record_in_dir(&inner.dir, id, inner.local_offset, move || {
+                        hooks.before_history_delete_rename();
+                    })?;
+                if outcome.deleted {
+                    events.push(HistoryEvent::Changed);
+                    let scan = scan_stable(&inner)?;
+                    apply_scan_outcome(&mut inner, scan);
+                }
+                (outcome.deleted, audio_dir, inner.deleter.clone())
+            };
 
-        let audio_result = assets::delete_audio_in_dir(&audio_dir, id, &deleter);
-        let (audio_deleted, audio_error) = match audio_result {
-            Ok(result) => (result.deleted, None),
-            Err(error) => (false, Some(error.to_string())),
-        };
-        self.publish(events);
-        Ok(DeleteResult {
-            id: id.to_string(),
-            record_deleted,
-            audio_deleted,
-            audio_error,
+            let audio_result = assets::delete_audio_in_dir(&audio_dir, id, &deleter);
+            let (audio_deleted, audio_error) = match audio_result {
+                Ok(result) => (result.deleted, None),
+                Err(error) => (false, Some(error.to_string())),
+            };
+            Ok(DeleteResult {
+                id: id.to_string(),
+                record_deleted,
+                audio_deleted,
+                audio_error,
+            })
         })
     }
 
@@ -485,10 +485,9 @@ impl HistoryService {
         filter: CleanupFilter,
     ) -> Result<CleanupPreview> {
         let (lower, upper) = filter.window.bounds(now);
-        let mut events = Vec::new();
-        let candidates = {
+        let candidates = self.with_events(|events| {
             let mut inner = self.inner.lock().expect("history service lock poisoned");
-            reconcile_if_initialized(&mut inner, &mut events)?;
+            reconcile_if_initialized(&mut inner, events)?;
             let audio_dir = assets::audio_dir_for_history_dir(&inner.dir);
             cleanup_preview_stable(
                 &inner.dir,
@@ -497,9 +496,8 @@ impl HistoryService {
                 upper,
                 filter.scope,
                 &inner.hooks,
-            )?
-        };
-        self.publish(events);
+            )
+        })?;
         Ok(CleanupPreview {
             filter,
             ids: candidates.ids,
@@ -570,6 +568,14 @@ impl HistoryService {
     }
 
     fn execute_record_cleanup(&self, ids: Vec<String>) -> Result<CleanupResult> {
+        self.with_events(|events| self.cleanup_records(ids, events))
+    }
+
+    fn cleanup_records(
+        &self,
+        ids: Vec<String>,
+        events: &mut Vec<HistoryEvent>,
+    ) -> Result<CleanupResult> {
         let mut result = CleanupResult {
             requested: ids.len() as u64,
             deleted: 0,
@@ -578,12 +584,11 @@ impl HistoryService {
         };
         let mut safe_ids = Vec::new();
         let mut audio_paths = BTreeMap::new();
-        let mut events = Vec::new();
         let deleter;
         let audio_dir;
         {
             let mut inner = self.inner.lock().expect("history service lock poisoned");
-            reconcile_if_initialized(&mut inner, &mut events)?;
+            reconcile_if_initialized(&mut inner, events)?;
             deleter = inner.deleter.clone();
             audio_dir = assets::audio_dir_for_history_dir(&inner.dir);
             for id in &ids {
@@ -623,9 +628,9 @@ impl HistoryService {
             result.deleted = deleted_ids.len() as u64;
             result.missing = (safe_ids.len().saturating_sub(deleted_ids.len())) as u64;
             if !deleted_ids.is_empty() {
+                events.push(HistoryEvent::Changed);
                 let scan = scan_stable(&inner)?;
                 apply_scan_outcome(&mut inner, scan);
-                events.push(HistoryEvent::Changed);
             }
         }
 
@@ -664,15 +669,13 @@ impl HistoryService {
                 }
             }
         }
-        self.publish(events);
         Ok(result)
     }
 
     pub fn append(&self, record: HistoryRecord) -> Result<()> {
-        let mut events = Vec::new();
-        {
+        self.with_events(|events| {
             let mut inner = self.inner.lock().expect("history service lock poisoned");
-            reconcile_if_initialized(&mut inner, &mut events)?;
+            reconcile_if_initialized(&mut inner, events)?;
             let path = store::path_for_month_in_dir(&inner.dir, record.started_at);
             store::append_record(&path, &record)?;
             inner.clear_search_cache();
@@ -688,9 +691,8 @@ impl HistoryService {
                 update_observed_entry(&mut inner.observed, name, Some(fp));
             }
             events.push(HistoryEvent::Appended(Box::new(record)));
-        }
-        self.publish(events);
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn watch(&self) -> Result<crate::history::HistoryWatcher> {
@@ -706,17 +708,14 @@ impl HistoryService {
     }
 
     pub(crate) fn mark_history_paths_changed(&self, paths: &[PathBuf]) {
-        let mut events = Vec::new();
-        {
+        self.with_events(|events| {
             let mut inner = self.inner.lock().expect("history service lock poisoned");
-            mark_paths_dirty(&mut inner, paths, &mut events);
-        }
-        self.publish(events);
+            mark_paths_dirty(&mut inner, paths, events);
+        });
     }
 
     pub(crate) fn mark_history_watcher_error(&self) {
-        let mut events = Vec::new();
-        {
+        self.with_events(|events| {
             let mut inner = self.inner.lock().expect("history service lock poisoned");
             inner.clear_search_cache();
             let was_clean = inner.dirty.is_empty();
@@ -724,14 +723,19 @@ impl HistoryService {
             if was_clean && !matches!(inner.state, IndexState::Uninitialized) {
                 events.push(HistoryEvent::Changed);
             }
-        }
-        self.publish(events);
+        });
     }
 
-    fn publish(&self, events: Vec<HistoryEvent>) {
+    // 请求即使以错误结束，也可能在核对文件指纹时发现外部变更。
+    // 闭包内的操作锁先释放，随后才广播这次请求收集到的事件。
+    fn with_events<T>(&self, request: impl FnOnce(&mut Vec<HistoryEvent>) -> T) -> T {
+        let mut events = Vec::new();
+        let result = request(&mut events);
+        events.dedup();
         for event in events {
             let _ = self.events.send(event);
         }
+        result
     }
 
     #[cfg(test)]
@@ -2501,6 +2505,36 @@ mod tests {
         service.mark_history_paths_changed(&[path]);
         assert!(service.inner.lock().unwrap().search_index.is_none());
         assert_eq!(service.page(query).unwrap().matched, Some(0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "history-search")]
+    #[test]
+    fn watcher_error_during_search_cannot_restore_the_evicted_cache() {
+        let dir = temp_dir("watcher-during-search");
+        write_line(&dir, record("a", datetime!(2026-06-12 00:00 UTC), "needle"));
+        let notify = Arc::new(std::sync::Mutex::new(None::<HistoryService>));
+        let hooks = TestHooks::default().with_after_read_file({
+            let notify = Arc::clone(&notify);
+            move || {
+                if let Some(service) = notify.lock().unwrap().take() {
+                    service.mark_history_watcher_error();
+                }
+            }
+        });
+        let service = HistoryService::with_test_hooks(dir.clone(), offset!(+0), hooks);
+        let query = HistoryQuery {
+            query: Some("needle".into()),
+            ..Default::default()
+        };
+        let cached = || service.inner.lock().unwrap().search_index.is_some();
+        assert_eq!(service.page(query.clone()).unwrap().matched, Some(1));
+        assert!(cached());
+        *notify.lock().unwrap() = Some(service.clone());
+        assert_eq!(service.page(query.clone()).unwrap().matched, Some(1));
+        assert!(!cached());
+        assert_eq!(service.page(query).unwrap().matched, Some(1));
+        assert!(cached());
         fs::remove_dir_all(dir).unwrap();
     }
 

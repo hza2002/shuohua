@@ -20,10 +20,7 @@ use crate::history::{
 
 impl HistoryService {
     pub fn page(&self, query: HistoryQuery) -> Result<HistoryPageResult> {
-        let mut events = Vec::new();
-        let page = self.page_stable(query, &mut events)?;
-        self.publish(events);
-        Ok(page)
+        self.with_events(|events| self.page_stable(query, events))
     }
 
     fn page_stable(
@@ -55,6 +52,7 @@ impl HistoryService {
                 let dir = inner.dir.clone();
                 let hooks = inner.hooks.clone();
                 pending = inner.search_index.take();
+                inner.search_invalidated = false;
                 drop(inner);
                 let result = search::read(&mut pending, &dir, &before, &query, &hooks);
                 inner = lock();
@@ -66,7 +64,7 @@ impl HistoryService {
                 Ok(page) if fingerprint_file_set(&inner.dir, &inner.hooks)? == before => {
                     // 只发布首次读前后指纹一致的索引，重试不复用失败的快照。
                     #[cfg(feature = "history-search")]
-                    if gate.is_some() {
+                    if gate.is_some() && !inner.search_invalidated {
                         inner.search_index = pending;
                     }
                     return Ok(page);

@@ -72,6 +72,10 @@ Watcher 只负责创建 history 目录、监听目录并 mark dirty；callback �
 
 External edits 语义是 eventually consistent：watcher 事件或下一次 request-time fingerprint 会修复 missed event；和任意 concurrent external writer 不承诺 linearizable。批量编辑 history JSONL 时建议先停 daemon。
 
+可选的 Cargo feature 默认关闭，去掉对应 feature 重新构建即可回退，无需迁移 history。
+
+- `history-stream` 让统计和清理预览逐行读取 JSONL。读取缓冲随最长行增长，统计桶和预览结果另计。删除重写仍严格校验每行，不能跳过损坏的尾行。
+
 **跨平台**：AppKit/core-graphics/objc2 依赖只挂 macOS target。真做 Linux/Windows 时补各平台 sibling（`_darwin.rs` / `overlay/<platform>/`），在此之前不提前扩大 trait 面。
 
 ## 4. 技术选型

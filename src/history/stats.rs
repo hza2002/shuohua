@@ -959,33 +959,8 @@ fn scan_once(
     };
     for entry in &before.0 {
         let path = dir.join(&entry.name);
-        let body = fs::read_to_string(&path)
-            .with_context(|| format!("read history {}", path.display()))?;
-        hooks.after_read_file();
-        let has_complete_final_line = body.ends_with('\n');
-        let mut lines = body.split('\n').peekable();
-        let mut previous_key: Option<(OffsetDateTime, String)> = None;
-        let mut line_no = 0usize;
-        while let Some(line) = lines.next() {
-            line_no += 1;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let record: HistoryRecord = match serde_json::from_str(line) {
-                Ok(record) => record,
-                Err(error) if lines.peek().is_none() && !has_complete_final_line => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %error,
-                        "ignoring truncated final history line"
-                    );
-                    break;
-                }
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("parse history line in {}", path.display()));
-                }
-            };
+        let mut previous_key = None;
+        super::jsonl::visit(&path, |record, line_no| {
             validate_record(&record, &path, line_no)?;
             let key = (record.started_at, record.id.clone());
             if previous_key
@@ -1000,7 +975,9 @@ fn scan_once(
             }
             previous_key = Some(key);
             add_record_to_index(&mut index, &record);
-        }
+            Ok(())
+        })?;
+        hooks.after_read_file();
     }
     Ok(index)
 }
@@ -1062,65 +1039,36 @@ fn cleanup_preview_once(
     let mut candidates = CleanupCandidates::default();
     for entry in &fingerprint.0 {
         let path = dir.join(&entry.name);
-        let body = fs::read_to_string(&path)
-            .with_context(|| format!("read history {}", path.display()))?;
-        hooks.after_read_file();
-        let has_complete_final_line = body.ends_with('\n');
-        let mut lines = body.split('\n').peekable();
-        while let Some(line) = lines.next() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let record: HistoryRecord = match serde_json::from_str(line) {
-                Ok(record) => record,
-                Err(_) if lines.peek().is_none() && !has_complete_final_line => break,
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("parse history line in {}", path.display()));
-                }
-            };
+        super::jsonl::visit(&path, |record, _| {
             let in_window = lower.is_none_or(|l| record.started_at >= l)
                 && upper.is_none_or(|u| record.started_at < u);
             if !in_window {
-                continue;
+                return Ok(());
             }
             match assets::classify_cleanup_audio(audio_dir, &record.id)? {
-                assets::CleanupAudioClass::Missing => {
-                    if scope == CleanupScope::RecordAndAudio {
-                        candidates.audio_ms =
-                            candidates.audio_ms.saturating_add(record.asr.audio_ms);
-                        candidates.oldest = Some(match candidates.oldest {
-                            Some(current) => current.min(record.started_at),
-                            None => record.started_at,
-                        });
-                        candidates.newest = Some(match candidates.newest {
-                            Some(current) => current.max(record.started_at),
-                            None => record.started_at,
-                        });
-                        candidates.ids.push(record.id);
-                    }
+                assets::CleanupAudioClass::Missing if scope == CleanupScope::AudioOnly => {
+                    return Ok(())
                 }
+                assets::CleanupAudioClass::Missing => {}
                 assets::CleanupAudioClass::Present { size_bytes, .. } => {
                     candidates.audio_bytes = candidates.audio_bytes.saturating_add(size_bytes);
-                    candidates.audio_ms = candidates.audio_ms.saturating_add(record.asr.audio_ms);
-                    candidates.oldest = Some(match candidates.oldest {
-                        Some(current) => current.min(record.started_at),
-                        None => record.started_at,
-                    });
-                    candidates.newest = Some(match candidates.newest {
-                        Some(current) => current.max(record.started_at),
-                        None => record.started_at,
-                    });
-                    candidates.ids.push(record.id);
                 }
                 assets::CleanupAudioClass::Unsafe(issue) => {
                     candidates.warnings.push(CleanupWarning {
                         id: record.id,
                         issue,
-                    })
+                    });
+                    return Ok(());
                 }
             }
-        }
+            candidates.audio_ms = candidates.audio_ms.saturating_add(record.asr.audio_ms);
+            let at = record.started_at;
+            candidates.oldest = Some(candidates.oldest.map_or(at, |current| current.min(at)));
+            candidates.newest = Some(candidates.newest.map_or(at, |current| current.max(at)));
+            candidates.ids.push(record.id);
+            Ok(())
+        })?;
+        hooks.after_read_file();
     }
     Ok(candidates)
 }

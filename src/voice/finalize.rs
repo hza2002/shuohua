@@ -65,11 +65,13 @@ impl TranscriptDisplay {
         overlay: Option<&OverlayHandle>,
     ) -> Result<(), HistoryError> {
         let command = match event {
+            AsrEvent::Final { text } if text.is_empty() => return Ok(()),
             AsrEvent::Final { text } => {
                 *current.final_text = Some(text.clone());
                 current.partial_text.clear();
                 let segments = *current.pending_overlay_segments;
                 self.replace_recent_segments(segments, text.clone());
+                state.correct_transcript(recording_id, &self.segments);
                 *current.pending_overlay_segments = 1;
                 OverlayCmd::ReplaceRecentSegments { segments, text }
             }
@@ -277,6 +279,79 @@ mod tests {
             None,
         )
         .await
+    }
+
+    #[test]
+    fn final_correction_reaches_overlay_and_both_live_and_late_subscribers() {
+        use crate::tui::{page::Page, status::StatusPage};
+        let state = StateStore::new();
+        let (_, mut updates) = state.subscribe_with_snapshot();
+        state.set_recording("rec".into(), time::OffsetDateTime::now_utc());
+        let (overlay, mut commands) = OverlayHandle::channel();
+        let mut display = TranscriptDisplay::new();
+        let mut captured = Vec::new();
+        let mut final_text = None;
+        let mut partial = String::new();
+        let mut pending = 0;
+        let now = Instant::now();
+        let segment = |text: &str| AsrEvent::Segment {
+            text: text.into(),
+            started_at: now,
+            ended_at: now,
+        };
+        for (step, event) in [
+            segment("上一段。"),
+            segment("旧"),
+            AsrEvent::Partial {
+                text: "尾巴".into(),
+                seq: 1,
+            },
+            AsrEvent::Final {
+                text: "修订。".into(),
+            },
+            AsrEvent::Final {
+                text: String::new(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            display
+                .apply(
+                    event,
+                    SessionTranscript {
+                        segments: &mut captured,
+                        final_text: &mut final_text,
+                        partial_text: &mut partial,
+                        pending_overlay_segments: &mut pending,
+                    },
+                    now,
+                    &state,
+                    "rec",
+                    Some(&overlay),
+                )
+                .unwrap();
+            if step == 0 {
+                // 模拟上一段已经结束，下一次 Final 只能修订本段。
+                pending = 0;
+                captured.clear();
+            }
+        }
+        let mut model = crate::overlay::OverlayModel::default();
+        while let Ok(command) = commands.try_recv() {
+            model.apply(command, &Default::default());
+        }
+        let mut live = StatusPage::new();
+        while let Ok(update) = updates.try_recv() {
+            live.apply_event(&update.into(), true);
+        }
+        let (late, _) = state.subscribe_with_snapshot();
+        assert_eq!(final_text.as_deref(), Some("修订。"));
+        assert_eq!(model.segments, ["上一段。", "修订。"]);
+        assert_eq!(live.segments, model.segments);
+        assert_eq!(late.segments, model.segments);
+        assert!(live.partial.is_empty() && late.partial.is_empty() && model.partial.is_empty());
+        assert_eq!((live.words, late.words), (model.words, model.words));
     }
 
     struct NoopSession;

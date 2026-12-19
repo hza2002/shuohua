@@ -15,7 +15,7 @@
 - **codec 在 provider 实现里写死**，不暴露用户。codec 是工程权衡（CPU/带宽/server 兼容），provider 作者拍板。
 - `send_pcm(is_last=true)` 后：正常结束发 `Done`；有最终文本用 `Segment` 或 `Final` 表达；无文本可直接 `Done`。
 - provider 未发 `Done` 就关事件流、或 voice 发 PCM 失败 → 视为 terminal error：保留已确认 segment 到 error history，跳过 post/dispatch（截断文本当成功是 bug）。
-- `Final` 是可选的 session 级最终全文；不支持时 voice 用 Segment 拼接 fallback。
+- `Final` 是可选的 session 级最终全文。非空时修订当前 session 的展示和归档文本。缺失或为空时保留已有结果，正常完成按 Segment 拼接。
 - **session 与 `open()` 必须 drop-safe**：`close()` 是优雅路径，drop 是兜底；session 被 drop 而没走 `close()` 时，不得遗留子进程 / websocket 连接 / 后台任务。两条路径都得幂等，close 后再 drop 不能 double-kill / double-cancel 报错。
 - **运行期写入必须有界**：voice → session 命令队列、WebSocket Sink 和 Apple helper stdin 共用固定的内部 2s 写入上限；超时返回 `TransportTimeout`，按 terminal error 收口。WebSocket 写入被取消或超时后直接 drop transport，不等待无界的 graceful close，也不把连接放回复用池。
 

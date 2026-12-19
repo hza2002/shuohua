@@ -607,6 +607,7 @@ impl From<DaemonState> for WireState {
 impl From<StateEvent> for Event {
     fn from(value: StateEvent) -> Self {
         match value {
+            StateEvent::Snapshot(snapshot) => snapshot_event(*snapshot),
             StateEvent::StateChanged {
                 state,
                 recording_id,

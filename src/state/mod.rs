@@ -71,6 +71,7 @@ pub enum SessionPhase {
 
 #[derive(Debug, Clone)]
 pub enum StateEvent {
+    Snapshot(Box<StateSnapshot>),
     StateChanged {
         state: DaemonState,
         recording_id: Option<String>,
@@ -229,6 +230,25 @@ impl StateStore {
         inner.snapshot.words =
             crate::text_stats::compute(&inner.snapshot.segments.join("")).words as u32;
         let _ = inner.tx.send(StateEvent::Segment { recording_id, text });
+    }
+
+    /// Segment 事件只能追加。服务端修订已确认的文字时，用同一份快照同步新旧订阅方。
+    pub(crate) fn correct_transcript(&self, recording_id: &str, segments: &[String]) {
+        let mut inner = self.inner.lock().expect("state lock poisoned");
+        let snapshot = &mut inner.snapshot;
+        if !current_recording_matches(snapshot, recording_id)
+            || (snapshot.segments == segments && snapshot.partial.is_empty())
+        {
+            return;
+        }
+        snapshot.segments = segments.to_vec();
+        snapshot.partial.clear();
+        snapshot.words = crate::text_stats::compute(&segments.join("")).words as u32;
+        if inner.tx.receiver_count() > 0 {
+            let _ = inner
+                .tx
+                .send(StateEvent::Snapshot(Box::new(inner.snapshot.clone())));
+        }
     }
 
     pub fn pipeline_step(&self, recording_id: String, step: PipelineStepHistory) {
@@ -423,6 +443,18 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn corrections_ignore_old_recordings_and_do_not_resend_unchanged_segments() {
+        let store = StateStore::new();
+        store.set_recording("rec".into(), datetime!(2026-06-13 12:00:00 UTC));
+        store.segment("rec".into(), "kept".into());
+        let (before, mut events) = store.subscribe_with_snapshot();
+        store.correct_transcript("previous", &["stale".into()]);
+        store.correct_transcript("rec", &before.segments);
+        assert_eq!(store.snapshot(), before);
+        assert!(events.try_recv().is_err());
     }
 
     #[test]

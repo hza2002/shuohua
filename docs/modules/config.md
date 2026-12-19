@@ -70,6 +70,8 @@ post `type = "llm"` 的 `base_url` 必填：实例文件必须显式写出 base_
 
 **`post.chain` 引用**：链元素是裸实例 ID（如 `deepseek`），resolver 查 `post/<id>.toml` 读 `type` 字段区分 rule/llm，与 ASR instance 同构。
 
+同一个实例可以在链中出现多次。重排和移除按所选位置生效，重排后光标跟随该成员。同名成员共享一份覆盖，移除最后一个时才删除该覆盖。切换组件后不再识别的覆盖可单独重置或批量清理，失效的密钥字段仍需掩码显示。
+
 **`[post.overrides.<id>]` profile 级 llm 覆盖**：`<id>` 必须是 `post.chain` 中的元素，且目标 `post/<id>.toml` 必须是 `type = "llm"` 组件；表内字段按 llm schema 校验，合并进该组件（override 优先）。三类硬错误（diagnostics 报 Error，path=`post.overrides`）：`<id>` 不在 chain 中（dangling）、`<id>` 目标是 rule 组件、表内含未知字段。运行期只对 llm 组件套用覆盖、对 rule 静默忽略（软链接语义在运行期，硬校验在 diagnostics）。
 
 ## voice preprocess

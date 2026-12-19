@@ -76,10 +76,29 @@ pub fn unset_override(path: &Path, section: &OverrideSection, field: &str) -> Re
 
 fn chain_array(doc: &mut toml_edit::DocumentMut) -> Result<&mut Array> {
     let post = ensure_table(doc.as_table_mut(), "post")?;
-    post.entry("chain")
+    let chain = post
+        .entry("chain")
         .or_insert_with(|| value(Array::new()))
         .as_array_mut()
-        .context("[post].chain is not an array")
+        .context("[post].chain is not an array")?;
+    anyhow::ensure!(
+        chain.iter().all(|item| item.is_str()),
+        "[post].chain contains a non-string element"
+    );
+    Ok(chain)
+}
+
+fn selected_chain<'a>(
+    doc: &'a mut toml_edit::DocumentMut,
+    index: usize,
+    id: &str,
+) -> Result<&'a mut Array> {
+    let chain = chain_array(doc)?;
+    anyhow::ensure!(
+        chain.get(index).and_then(|item| item.as_str()) == Some(id),
+        "selected [post].chain member changed"
+    );
+    Ok(chain)
 }
 
 pub fn add_chain_member(path: &Path, id: &str) -> Result<()> {
@@ -88,16 +107,14 @@ pub fn add_chain_member(path: &Path, id: &str) -> Result<()> {
     write_validated(path, &doc)
 }
 
-pub fn remove_chain_member(path: &Path, id: &str) -> Result<()> {
+pub fn remove_chain_member(path: &Path, index: usize, id: &str) -> Result<()> {
     let mut doc = read_document(path)?;
-    let arr = chain_array(&mut doc)?;
-    // remove first matching occurrence
-    let idx = arr.iter().position(|x| x.as_str() == Some(id));
-    if let Some(idx) = idx {
-        arr.remove(idx);
+    let chain = selected_chain(&mut doc, index, id)?;
+    chain.remove(index);
+    // 重复成员按位置编辑，只有移除最后一个同名成员才清理共享覆盖。
+    if !chain.iter().any(|item| item.as_str() == Some(id)) {
+        unset_override_table(&mut doc, id);
     }
-    // drop its override table if present
-    let _ = unset_override_table(&mut doc, id);
     write_validated(path, &doc)
 }
 
@@ -111,31 +128,18 @@ fn unset_override_table(doc: &mut toml_edit::DocumentMut, id: &str) -> Option<()
     Some(())
 }
 
-pub fn move_chain_member(path: &Path, idx: usize, dir: MoveDir) -> Result<()> {
+pub fn move_chain_member(path: &Path, index: usize, id: &str, dir: MoveDir) -> Result<usize> {
     let mut doc = read_document(path)?;
-    let arr = chain_array(&mut doc)?;
+    let chain = selected_chain(&mut doc, index, id)?;
     let target = match dir {
-        MoveDir::Up if idx > 0 => idx - 1,
-        MoveDir::Down if idx + 1 < arr.len() => idx + 1,
-        _ => return Ok(()),
+        MoveDir::Up if index > 0 => index - 1,
+        MoveDir::Down if index + 1 < chain.len() => index + 1,
+        _ => return Ok(index),
     };
-    // toml_edit Array has no swap; rebuild from the string values. Error rather
-    // than silently drop a non-string element (which would truncate the chain).
-    let mut items: Vec<String> = arr
-        .iter()
-        .map(|x| {
-            x.as_str()
-                .map(str::to_string)
-                .context("[post].chain contains a non-string element")
-        })
-        .collect::<Result<Vec<_>>>()?;
-    items.swap(idx, target);
-    let mut rebuilt = Array::new();
-    for it in items {
-        rebuilt.push(it);
-    }
-    *arr = rebuilt;
-    write_validated(path, &doc)
+    let moved = chain.remove(index);
+    chain.insert_formatted(target, moved);
+    write_validated(path, &doc)?;
+    Ok(target)
 }
 
 pub fn drop_invalid_overrides(path: &Path, invalid: &[(OverrideSection, String)]) -> Result<()> {
@@ -181,7 +185,7 @@ mod tests {
             members.insert(index, bad.to_string());
             let before = format!("[asr]\ninstance='apple'\n[post]\nchain=[{}]\n", members.join(", "));
             let p = temp_profile(&before);
-            let result = move_chain_member(&p, 0, MoveDir::Down);
+            let result = move_chain_member(&p, 0, "first", MoveDir::Down);
             let after = fs::read_to_string(&p).unwrap();
             fs::remove_file(p).unwrap();
 
@@ -195,7 +199,7 @@ mod tests {
         let path = temp_profile(
             "post = { chain = ['a', 'b'], overrides = { a = { model = 'one' }, b = { model = 'two' } } }\n[asr]\ninstance = 'apple'\n",
         );
-        remove_chain_member(&path, "a").unwrap();
+        remove_chain_member(&path, 0, "a").unwrap();
         let body = fs::read_to_string(&path).unwrap();
         let parsed: toml::Value = toml::from_str(&body).unwrap();
         let overrides = &parsed["post"]["overrides"];
@@ -231,7 +235,7 @@ mod tests {
             value("x"),
         )
         .unwrap();
-        remove_chain_member(&p, "openai").unwrap();
+        remove_chain_member(&p, 2, "openai").unwrap();
         let doc = fs::read_to_string(&p).unwrap();
         assert!(
             !doc.contains("openai"),
@@ -266,9 +270,18 @@ mod tests {
     }
 
     #[test]
+    fn stale_member_selection_does_not_change_the_chain() {
+        let p = temp_profile(BASE);
+        assert!(move_chain_member(&p, 2, "deepseek", MoveDir::Up).is_err());
+        assert!(remove_chain_member(&p, 0, "deepseek").is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), BASE);
+        fs::remove_file(p).unwrap();
+    }
+
+    #[test]
     fn move_chain_member_swaps_order() {
         let p = temp_profile(BASE);
-        move_chain_member(&p, 1, MoveDir::Up).unwrap();
+        move_chain_member(&p, 1, "deepseek", MoveDir::Up).unwrap();
         let prof = crate::config::profile::parse(&fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(prof.post.chain, vec!["deepseek", "zh_filter"]);
         let _ = fs::remove_file(p);

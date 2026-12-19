@@ -2061,7 +2061,7 @@ impl ConfigurePage {
             TypedInput::Str(value.to_string())
         };
         if m.target.is_composer() {
-            return self.commit_composer_edit(&m.field_path, &m.buffer, input);
+            return self.commit_composer_edit(&m.field_path, error_value, input);
         }
         let Some(source) = m.target.file_path() else {
             return EditOutcome::default();

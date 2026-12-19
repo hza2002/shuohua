@@ -90,7 +90,8 @@ CGEventTap 在 OS 层捕获所有键盘事件、不过滤——trigger/cancel/re
   - 保存前对整份文档跑 `validate_value`，按 `blocking_errors` 决定是否放行：结构性 Error（类型 / 范围 / 未知字段 / 枚举）阻止写盘；**未填 secret 这类 readiness Error 放行**——好让含多个空密钥的半成品逐字段填；Warning 一律放行。真正拦空密钥的是加载/运行时的 `reject_schema_diagnostics`（连 Warning 一起 bail），以及 provider 自己的非空校验。
   - `set_field` = `apply_field`（在内存 `DocumentMut` 上写入 + 校验）再原子写盘；新建草稿复用同一 `apply_field`，故新建与编辑同一套校验（见下「新建 = 编辑」）。
   - 写盘前先写临时文件，然后 `rename` 原子替换，避免写一半的配置文件。
-  - `unset_field` 删除键，让字段回到 schema 默认；字段若原本不存在则静默成功。
+  - 普通表和内联表遵循相同的字段写入与重置规则，保留同级键与注释。父级不是表时不能覆盖它来新增子字段。
+  - `unset_field` 删除键，让字段回到 schema 默认。字段原本不存在时直接返回，不创建或改写文件。保存和重置都允许暂缺密钥，但密钥类型错误仍阻止写盘。
 - **新建 = 编辑**：新建实例不是独立表单，而是一份**未落盘的内存草稿文档**（ASR 用 `AsrDraftDoc`）。字段控件/校验完全复用 `field_view` + `field_write`——草稿只是「还没写盘的文件」：全字段（含 secret）就地填，`Ctrl-S` 一次落盘完整文件，`Esc` 干净丢弃、不留半成品。ASR 的 `type` 是首行可切 `Select`，切换即按 registry 模板重铺草稿（同 LLM 的 `preset`）；`file_id` 是实例文件名、不是 schema 字段。LLM/Profile 目前仍用各自的 `LlmComponentDraft`/`ProfileDraftForm`（字段单独定义，尚未并入 schema 驱动草稿）。
 - **打开配置文件**：以 TUI 内编辑为主。`e` 用系统默认应用打开当前选中的配置文件（不走 `$EDITOR`，避免在 TUI 里 spawn 终端编辑器抢屏），`r` 在 Finder 中定位文件 / 打开所在目录。新建组件后不自动打开编辑器。
 - **热重载**：写入 `config.toml` 后立即通过 `Command::ReloadConfig` 触发 daemon 重载（`reload_config`）；其他文件（profile/asr/post）的变更在下次录音会话开始时生效。

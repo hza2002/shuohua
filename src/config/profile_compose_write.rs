@@ -1,9 +1,9 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use toml_edit::{value, Array, Item, Table};
+use toml_edit::{value, Array, Item, TableLike};
 
-use crate::config::field_write::{atomic_write, read_document};
+use crate::config::field_write::{atomic_write, ensure_table, read_document, set_value};
 use crate::config::schema::{self, SchemaId};
 use crate::config::spec::{validate_value, Severity};
 
@@ -33,70 +33,51 @@ fn write_validated(path: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
     atomic_write(path, &rendered)
 }
 
-/// Navigate to the toml_edit table for a section, creating parents as needed.
 fn section_table<'a>(
     doc: &'a mut toml_edit::DocumentMut,
     section: &OverrideSection,
-) -> &'a mut Table {
+) -> Result<&'a mut dyn TableLike> {
     match section {
         OverrideSection::Asr => ensure_table(doc.as_table_mut(), "asr"),
         OverrideSection::Overrides(id) => {
-            let post = ensure_table(doc.as_table_mut(), "post");
-            let overrides = ensure_table(post, "overrides");
+            let post = ensure_table(doc.as_table_mut(), "post")?;
+            let overrides = ensure_table(post, "overrides")?;
             ensure_table(overrides, id)
         }
     }
 }
 
-fn ensure_table<'a>(parent: &'a mut Table, key: &str) -> &'a mut Table {
-    // Promote a user-authored inline table (`key = { ... }`) to a regular table
-    // so we edit it in place instead of clobbering its existing keys.
-    if parent.get(key).is_some_and(Item::is_inline_table) {
-        if let Some(inline) = parent[key].as_inline_table().cloned() {
-            parent[key] = Item::Table(inline.into_table());
-        }
-    }
-    if !parent.contains_key(key) || !parent[key].is_table() {
-        parent[key] = Item::Table(Table::new());
-    }
-    parent[key].as_table_mut().expect("created table")
-}
-
 pub fn set_override(path: &Path, section: &OverrideSection, field: &str, v: Item) -> Result<()> {
     let mut doc = read_document(path)?;
-    section_table(&mut doc, section)[field] = v;
+    set_value(section_table(&mut doc, section)?, field, v);
     write_validated(path, &doc)
+}
+
+fn remove_override(
+    doc: &mut toml_edit::DocumentMut,
+    section: &OverrideSection,
+    field: &str,
+) -> Result<()> {
+    let table = section_table(doc, section)?;
+    table.remove(field);
+    if let OverrideSection::Overrides(id) = section {
+        if table.is_empty() {
+            unset_override_table(doc, id);
+        }
+    }
+    Ok(())
 }
 
 pub fn unset_override(path: &Path, section: &OverrideSection, field: &str) -> Result<()> {
     let mut doc = read_document(path)?;
-    section_table(&mut doc, section).remove(field);
-    // If an [post.overrides.<id>] table is now empty, drop it entirely.
-    if let OverrideSection::Overrides(id) = section {
-        if let Some(post) = doc.get_mut("post").and_then(Item::as_table_mut) {
-            if let Some(ov) = post.get_mut("overrides").and_then(Item::as_table_mut) {
-                if ov
-                    .get(id)
-                    .and_then(Item::as_table)
-                    .is_some_and(Table::is_empty)
-                {
-                    ov.remove(id);
-                }
-                if ov.is_empty() {
-                    post.remove("overrides");
-                }
-            }
-        }
-    }
+    remove_override(&mut doc, section, field)?;
     write_validated(path, &doc)
 }
 
 fn chain_array(doc: &mut toml_edit::DocumentMut) -> Result<&mut Array> {
-    let post = ensure_table(doc.as_table_mut(), "post");
-    if post.get("chain").and_then(Item::as_array).is_none() {
-        post["chain"] = value(Array::new());
-    }
-    post["chain"]
+    let post = ensure_table(doc.as_table_mut(), "post")?;
+    post.entry("chain")
+        .or_insert_with(|| value(Array::new()))
         .as_array_mut()
         .context("[post].chain is not an array")
 }
@@ -121,8 +102,8 @@ pub fn remove_chain_member(path: &Path, id: &str) -> Result<()> {
 }
 
 fn unset_override_table(doc: &mut toml_edit::DocumentMut, id: &str) -> Option<()> {
-    let post = doc.get_mut("post")?.as_table_mut()?;
-    let ov = post.get_mut("overrides")?.as_table_mut()?;
+    let post = doc.get_mut("post")?.as_table_like_mut()?;
+    let ov = post.get_mut("overrides")?.as_table_like_mut()?;
     ov.remove(id);
     if ov.is_empty() {
         post.remove("overrides");
@@ -160,23 +141,7 @@ pub fn move_chain_member(path: &Path, idx: usize, dir: MoveDir) -> Result<()> {
 pub fn drop_invalid_overrides(path: &Path, invalid: &[(OverrideSection, String)]) -> Result<()> {
     let mut doc = read_document(path)?;
     for (section, field) in invalid {
-        section_table(&mut doc, section).remove(field);
-    }
-    // collapse now-empty override tables
-    if let Some(post) = doc.get_mut("post").and_then(Item::as_table_mut) {
-        if let Some(ov) = post.get_mut("overrides").and_then(Item::as_table_mut) {
-            let empties: Vec<String> = ov
-                .iter()
-                .filter(|(_, v)| v.as_table().is_some_and(Table::is_empty))
-                .map(|(k, _)| k.to_string())
-                .collect();
-            for k in empties {
-                ov.remove(&k);
-            }
-            if ov.is_empty() {
-                post.remove("overrides");
-            }
-        }
+        remove_override(&mut doc, section, field)?;
     }
     write_validated(path, &doc)
 }
@@ -223,6 +188,33 @@ mod tests {
             prop_assert!(result.is_err());
             prop_assert_eq!(after, before);
         }
+    }
+
+    #[test]
+    fn removing_an_inline_chain_member_drops_only_its_overrides() {
+        let path = temp_profile(
+            "post = { chain = ['a', 'b'], overrides = { a = { model = 'one' }, b = { model = 'two' } } }\n[asr]\ninstance = 'apple'\n",
+        );
+        remove_chain_member(&path, "a").unwrap();
+        let body = fs::read_to_string(&path).unwrap();
+        let parsed: toml::Value = toml::from_str(&body).unwrap();
+        let overrides = &parsed["post"]["overrides"];
+        assert!(overrides.get("a").is_none());
+        assert_eq!(overrides["b"]["model"].as_str(), Some("two"));
+        assert_eq!(
+            crate::config::profile::parse(&body).unwrap().post.chain,
+            ["b"]
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn appending_to_a_malformed_chain_leaves_the_file_intact() {
+        let before = "post = { chain = 'one' }\n[asr]\ninstance = 'apple'\n";
+        let path = temp_profile(before);
+        assert!(add_chain_member(&path, "new").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

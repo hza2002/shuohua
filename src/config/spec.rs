@@ -273,7 +273,7 @@ pub fn validate_value(spec: &ConfigSpec, value: &toml::Value) -> Vec<Diagnostic>
     diagnostics
 }
 
-fn value_at_path<'a>(value: &'a toml::Value, path: &str) -> Option<&'a toml::Value> {
+pub(super) fn value_at_path<'a>(value: &'a toml::Value, path: &str) -> Option<&'a toml::Value> {
     let mut current = value;
     for part in path.split('.') {
         current = current.as_table()?.get(part)?;

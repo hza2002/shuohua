@@ -45,7 +45,7 @@
 2. 在 `kind_from_value` 的 match 添加新 `type` 字符串分支（如 `"whisper" => Ok(AsrKind::Whisper)`）。
 3. 在 `src/config/schema.rs` 添加对应 `SchemaId`（如 `AsrWhisper`）并实现 spec builder，供 `spec_for_config_file` 路由。
 4. 在 `src/asr/providers/` 实现 `AsrProvider`（`name`/`caps`/`open`）+ `AsrSession`（`send_pcm`/`close`）；provider 私有字段只在自身 deserialize，不暴露给 voice/config。
-5. 在 `src/asr/providers/mod.rs` 的 `build_from_instance` 添加 `AsrKind::Whisper =>` 分支。
+5. 在 `src/asr/providers/mod.rs` 的 `ProviderSetup::load` 添加 `AsrKind::Whisper` 分支。录音、doctor 和 TUI 共用这个构造入口。显式连通性检查的探测帧、收口超时与提示由 `ProviderSetup` 统一处理。
 6. 在 `src/config/template/registry.rs` 注册一个 `kind: TemplateKind::Asr` 的模板（`asr/<name>`），否则 TUI 的 `asr_kind_ids()`（由 `asr_templates()` 生成）不会列出该 type，创建表单也无法选它。
 7. canonical 输入是 `send_pcm(&[i16])`（16kHz mono s16le）；provider 内部自行转目标格式。
 8. `open_timeout_ms` / `finalize_timeout_ms` 是 provider 私有默认（Doubao 12s/12s、Apple 5s/5s）；它们是 voice 层消费的 provider runtime option，不是协议字段。

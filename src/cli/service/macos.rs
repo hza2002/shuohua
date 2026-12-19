@@ -404,7 +404,7 @@ async fn uds_status() -> Result<Option<DaemonProbe>> {
             } => Ok(ControlFlow::Break(DaemonProbe {
                 line: format!(
                     "daemon: running pid={pid} uptime={} ready={ready} state={state:?} recording={}",
-                    format_duration(uptime_ms),
+                    crate::cli::format_duration(uptime_ms),
                     recording_id.as_deref().unwrap_or("-")
                 ),
                 ready,
@@ -638,20 +638,6 @@ fn xml_escape(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
-}
-
-fn format_duration(ms: u64) -> String {
-    let secs = ms / 1000;
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    if h > 0 {
-        format!("{h}h{m}m{s}s")
-    } else if m > 0 {
-        format!("{m}m{s}s")
-    } else {
-        format!("{s}s")
-    }
 }
 
 #[cfg(test)]

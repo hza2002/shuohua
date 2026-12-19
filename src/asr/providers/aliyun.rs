@@ -69,30 +69,6 @@ impl AliyunProvider {
     pub fn options(&self) -> crate::asr::providers::ProviderOptions {
         runtime_options(&self.config)
     }
-
-    pub async fn check_runtime(&self, ctx: SessionCtx) -> Result<(), AsrError> {
-        let (mut session, mut events) = self.open(ctx).await?;
-        session.send_pcm(&[0; CHUNK_SAMPLES], true).await?;
-        let done = tokio::time::timeout(Duration::from_secs(12), async {
-            while let Some(event) = events.recv().await {
-                match event {
-                    AsrEvent::Done => return Ok(()),
-                    AsrEvent::Error { err } => return Err(err),
-                    AsrEvent::Partial { .. }
-                    | AsrEvent::Segment { .. }
-                    | AsrEvent::Final { .. } => {}
-                }
-            }
-            Err(AsrError::Protocol(
-                "aliyun stream closed before done".into(),
-            ))
-        })
-        .await
-        .map_err(|_| AsrError::Timeout);
-        let close_result = session.close().await;
-        done??;
-        close_result
-    }
 }
 
 #[async_trait]
@@ -157,7 +133,7 @@ impl AliyunProvider {
         tokio_tungstenite::connect_async(request)
             .await
             .map(|(ws, _)| ws)
-            .map_err(connect_error)
+            .map_err(super::connect_error)
     }
 
     async fn take_idle(&self) -> Option<Ws> {
@@ -169,7 +145,7 @@ impl AliyunProvider {
 async fn start_task(ws: &mut Ws, run_task: &Value, task_id: &str) -> Result<(), AsrError> {
     ws.send(Message::Text(run_task.to_string().into()))
         .await
-        .map_err(send_error)?;
+        .map_err(super::send_error)?;
     wait_task_started(ws, task_id).await
 }
 
@@ -273,9 +249,10 @@ async fn wait_task_started(ws: &mut Ws, task_id: &str) -> Result<(), AsrError> {
                     }
                 }
             }
-            Some(Ok(Message::Ping(payload))) => {
-                ws.send(Message::Pong(payload)).await.map_err(send_error)?
-            }
+            Some(Ok(Message::Ping(payload))) => ws
+                .send(Message::Pong(payload))
+                .await
+                .map_err(super::send_error)?,
             Some(Ok(Message::Close(_))) | None => {
                 return Err(AsrError::Network(
                     "aliyun websocket closed before task-started".into(),
@@ -353,7 +330,7 @@ async fn session_task(
                     if let Err(error) = super::bounded_session_io(
                         &cancel,
                         "aliyun websocket send",
-                        sink.send(Message::Binary(pcm_bytes(&chunk).into())),
+                        sink.send(Message::Binary(super::pcm_bytes(&chunk).into())),
                     ).await {
                         emit_non_cancel_error(&evt_tx, error).await;
                         return;
@@ -364,7 +341,7 @@ async fn session_task(
                         if let Err(error) = super::bounded_session_io(
                             &cancel,
                             "aliyun websocket send",
-                            sink.send(Message::Binary(pcm_bytes(&audio).into())),
+                            sink.send(Message::Binary(super::pcm_bytes(&audio).into())),
                         ).await {
                             emit_non_cancel_error(&evt_tx, error).await;
                             return;
@@ -438,14 +415,6 @@ async fn session_task(
         });
     }
     let _ = evt_tx.send(AsrEvent::Done).await;
-}
-
-fn pcm_bytes(samples: &[i16]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(samples.len() * 2);
-    for sample in samples {
-        bytes.extend_from_slice(&sample.to_le_bytes());
-    }
-    bytes
 }
 
 #[derive(Debug, Deserialize)]
@@ -582,22 +551,6 @@ async fn emit_non_cancel_error(tx: &mpsc::Sender<AsrEvent>, error: AsrError) {
     if !matches!(error, AsrError::Canceled) {
         emit_error(tx, error).await;
     }
-}
-
-fn connect_error(error: tokio_tungstenite::tungstenite::Error) -> AsrError {
-    use tokio_tungstenite::tungstenite::Error::Http;
-    if let Http(response) = &error {
-        return match response.status().as_u16() {
-            401 | 403 => AsrError::Auth(format!("HTTP {}", response.status())),
-            429 => AsrError::Quota,
-            code => AsrError::Network(format!("HTTP {code}")),
-        };
-    }
-    AsrError::Network(error.to_string())
-}
-
-fn send_error(error: tokio_tungstenite::tungstenite::Error) -> AsrError {
-    AsrError::Network(format!("ws send: {error}"))
 }
 
 #[cfg(test)]

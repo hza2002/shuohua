@@ -79,42 +79,12 @@ impl DoubaoProvider {
         )?))
     }
 
-    pub fn finalize_timeout_ms(&self) -> u64 {
-        self.config.finalize_timeout_ms
-    }
-
     pub fn options(&self) -> crate::asr::providers::ProviderOptions {
         crate::asr::providers::ProviderOptions {
             local_vad: self.config.local_vad,
             open_timeout_ms: self.config.open_timeout_ms,
             finalize_timeout_ms: self.config.finalize_timeout_ms,
         }
-    }
-
-    pub async fn check_runtime(&self, ctx: SessionCtx) -> Result<(), AsrError> {
-        let (mut session, mut events) = self.open(ctx).await?;
-        // Keep the probe short: it validates init payload + final audio frame
-        // acceptance without trying to assess recognition quality.
-        session.send_pcm(&[0i16; 1600], true).await?;
-        let done = tokio::time::timeout(Duration::from_millis(self.finalize_timeout_ms()), async {
-            while let Some(event) = events.recv().await {
-                match event {
-                    AsrEvent::Done => return Ok(()),
-                    AsrEvent::Error { err } => return Err(err),
-                    AsrEvent::Partial { .. }
-                    | AsrEvent::Segment { .. }
-                    | AsrEvent::Final { .. } => {}
-                }
-            }
-            Err(AsrError::Protocol(
-                "doubao stream closed before done".into(),
-            ))
-        })
-        .await
-        .map_err(|_| AsrError::Timeout);
-        let close_result = session.close().await;
-        done??;
-        close_result
     }
 }
 
@@ -178,7 +148,7 @@ impl AsrProvider for DoubaoProvider {
         let frame = encode_full_client_request(&payload_bytes, 1);
         ws.send(Message::Binary(frame.into()))
             .await
-            .map_err(send_err)?;
+            .map_err(super::send_error)?;
 
         // 启动 session task
         let (cmd_tx, cmd_rx) = mpsc::channel::<PcmCmd>(64);
@@ -208,10 +178,6 @@ fn connect_err(e: tokio_tungstenite::tungstenite::Error) -> AsrError {
     }
 }
 
-fn send_err(e: tokio_tungstenite::tungstenite::Error) -> AsrError {
-    AsrError::Network(format!("ws send: {e}"))
-}
-
 // ============================================================
 // 3. Session
 // ============================================================
@@ -232,10 +198,7 @@ impl AsrSession for DoubaoSession {
     async fn send_pcm(&mut self, pcm: &[i16], is_last: bool) -> Result<(), AsrError> {
         // i16 → u8 BE? No — Doubao bigmodel_async expects pcm_s16le (little endian)
         // per audio.format=pcm + bits=16 + ASR convention. Same as cpal native.
-        let mut bytes = Vec::with_capacity(pcm.len() * 2);
-        for &s in pcm {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
+        let bytes = super::pcm_bytes(pcm);
         super::send_session_command(
             &self.cmd_tx,
             PcmCmd::Audio { bytes, is_last },
@@ -497,11 +460,11 @@ async fn handle_response(
                         text: u.text.clone(),
                         started_at: u
                             .start_time_ms
-                            .map(|ms| started_at + std::time::Duration::from_millis(ms))
+                            .map(|ms| started_at + Duration::from_millis(ms))
                             .unwrap_or(started_at),
                         ended_at: u
                             .end_time_ms
-                            .map(|ms| started_at + std::time::Duration::from_millis(ms))
+                            .map(|ms| started_at + Duration::from_millis(ms))
                             .unwrap_or_else(Instant::now),
                     })
                     .await;
@@ -549,7 +512,7 @@ fn doubao_server_error_summary(payload: &[u8]) -> String {
     let mut parts = Vec::new();
     for name in ["code", "error_code", "message", "error", "msg"] {
         if let Some(text) = value.get(name).and_then(Value::as_str) {
-            let text = sanitize_remote_error_text(text, 256);
+            let text = super::sanitize_remote_error_text(text, 256);
             if !text.is_empty() {
                 parts.push(format!("{name}={text}"));
             }
@@ -560,28 +523,6 @@ fn doubao_server_error_summary(payload: &[u8]) -> String {
     } else {
         format!("doubao server error {}", parts.join(" "))
     }
-}
-
-fn sanitize_remote_error_text(text: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut last_was_space = false;
-    for ch in text.trim().chars() {
-        let mapped = if ch.is_control() { ' ' } else { ch };
-        if mapped.is_whitespace() {
-            if !last_was_space {
-                out.push(' ');
-                last_was_space = true;
-            }
-        } else {
-            out.push(mapped);
-            last_was_space = false;
-        }
-        if out.chars().count() >= max_chars {
-            out.push_str("... [truncated]");
-            break;
-        }
-    }
-    out.trim().to_string()
 }
 
 // ============================================================

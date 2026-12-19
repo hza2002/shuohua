@@ -3774,4 +3774,51 @@ mod tests {
         assert!(frame_has_signal(&[0, MIN_NONZERO_AMPLITUDE + 1, 0]));
         assert!(frame_has_signal(&[80, -50, 60]));
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_stalled_send_is_bounded_and_never_billed(
+            prior in 0u64..1_000_000, len in 1usize..4096,
+        ) {
+            crate::with_test_clock(async {
+                let mut session: Box<dyn AsrSession> = Box::new(PendingSendSession);
+                let mut sent = prior;
+                let result = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    send_pcm_chunk(&mut session, &vec![1; len], &mut sent),
+                ).await.expect("provider write must have its own deadline");
+                assert_eq!(result.unwrap_err().kind, "asr_send");
+                assert_eq!(sent, prior);
+            });
+        }
+
+        #[test]
+        fn prop_first_replay_includes_retained_signal_before_late_vad(
+            first in 1u64..16000, lag in 1u64..32000, pre_roll in 0u64..8000, oldest in 0u64..12000,
+        ) {
+            let speech = first + pre_roll + lag;
+            let start = compute_resume_start_sample(speech, pre_roll, 0, 0, oldest, Some(first));
+            assert!(start >= oldest);
+            assert!(start <= first.max(oldest));
+        }
+
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+        #[test]
+        fn prop_startup_keeps_the_full_signal_lookback(
+            duration_ms in 1usize..=1200, callback in 64usize..1024,
+        ) {
+            let samples: Vec<i16> = (0..duration_ms * 16).map(|i| i as i16).collect();
+            let retention = startup_timeline_retention_ms(&crate::config::VoiceVadCfg::default());
+            let mut timeline = crate::voice::timeline::PcmTimeline::new(retention);
+            for chunk in samples.chunks(callback) {
+                timeline.push(chunk);
+            }
+            let retained = timeline.slice_from(0).samples;
+            assert_eq!(retained.len(), samples.len());
+            assert_eq!(retained, samples);
+        }
+    }
 }

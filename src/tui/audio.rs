@@ -337,4 +337,18 @@ mod tests {
 
         assert!(err.to_string().contains("unsupported audio"));
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_invalid_recording_ids_have_no_audio_file(
+            id in "[a-z0-9_-]{1,24}", nested in proptest::bool::ANY,
+        ) {
+            let state = Path::new("state");
+            let id = if nested { format!("../{id}") } else { id };
+            assert_eq!(audio_path_for_record_in_state_dir(state, &id), state.join("audio"));
+            let info = audio_info_for_recording_id_in_state_dir(state, &id);
+            assert!(!info.exists());
+            assert_eq!(info.path, state.join("audio"));
+        }
+    }
 }

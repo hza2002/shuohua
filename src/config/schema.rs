@@ -906,4 +906,16 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(root);
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_theme_glass_fields_belong_under_macos(radius in 0u8..100, clear in proptest::bool::ANY) {
+            let style = if clear { "clear" } else { "blur" };
+            let current = format!("[overlay.macos]\nglass_style = '{style}'\nbackground_blur_radius = {radius}");
+            let legacy = format!("[overlay.glass]\nstyle = '{style}'\nbackground_blur_radius = {radius}");
+            let validate = |body: &str| crate::config::spec::validate_value(&theme_spec(), &toml::from_str(body).unwrap());
+            assert!(validate(&current).is_empty());
+            assert!(!validate(&legacy).is_empty());
+        }
+    }
 }

@@ -331,6 +331,21 @@ fn display_array_value(value: &toml::Value) -> String {
 mod tests {
     use super::*;
     use crate::config::schema::{spec_for, SchemaId};
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn explicit_integer_origin_tracks_default(default in 0_i64..5000) {
+            let spec = ConfigSpec::new("config")
+                .field(FieldSpec::integer("delay_ms").default(default.to_string()));
+            for (delay, origin) in [(default, FieldOrigin::Default), (default + 1, FieldOrigin::Set)] {
+                let parsed = toml::toml! { delay_ms = (delay) }.into();
+                let views = field_views("config.toml", &spec, &parsed, Path::new("."));
+                prop_assert_eq!(views[0].origin, origin);
+                prop_assert_eq!(&views[0].effective, &delay.to_string());
+            }
+        }
+    }
 
     #[test]
     fn views_show_full_schema_with_defaults_and_origin() {

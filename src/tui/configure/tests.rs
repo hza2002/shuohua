@@ -2590,6 +2590,25 @@ fn delete_post_component_blocked_when_referenced_by_profile() {
     assert!(path.exists(), "file must still exist after blocked delete");
 }
 
+proptest::proptest! {
+    #[test]
+    fn overview_navigates_only_main_fields(groups in "[mp]{1,32}") {
+        let mut page = ConfigurePage::new();
+        page.module = ConfigureModule::Overview;
+        page.focus = ConfigureFocus::Fields;
+        page.rows = groups.chars().enumerate().map(|(i, ch)| {
+            let group = if ch == 'm' { "main" } else { "profile" };
+            sample_row(group, &i.to_string(), "field", "config.toml")
+        }).collect();
+        proptest::prop_assert_eq!(page.current_len(), groups.matches('m').count());
+        for (i, _) in groups.match_indices('m') {
+            let row = page.selected_settings_row().unwrap();
+            proptest::prop_assert_eq!(&row.field_path, &i.to_string());
+            page.move_selection(1);
+        }
+    }
+}
+
 #[test]
 fn toggle_preserves_cursor_bounds_and_ignores_backspace() {
     let mut page = ConfigurePage::new();

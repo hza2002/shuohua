@@ -112,4 +112,21 @@ stream_mode = 9
         assert!(error.contains("maximum"), "{error}");
         let _ = fs::remove_file(path);
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+        #[test]
+        fn prop_doubao_keys_ignore_surrounding_whitespace(
+            key in "[a-z0-9]{1,24}", pad in "[ \\t]{1,8}",
+        ) {
+            let path = std::env::temp_dir().join(ulid::Ulid::generate().to_string());
+            let body = format!("type = 'doubao'\napp_key = '{pad}{key}'\naccess_key = '{key}{pad}'\n");
+            std::fs::write(&path, body).unwrap();
+            let cfg = load_config_with_overrides_from_path(&path, None);
+            std::fs::remove_file(path).unwrap();
+            let cfg = cfg.unwrap();
+            assert_eq!(cfg.app_key, key);
+            assert_eq!(cfg.access_key, key);
+        }
+    }
 }

@@ -890,4 +890,19 @@ mod tests {
         let back: HistoryRecord = serde_json::from_str(&s).unwrap();
         assert_eq!(record, back);
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_only_calendar_months_are_discovered(year in 1000u16..=9999, month in 0u8..100) {
+            let dir = std::env::temp_dir().join(ulid::Ulid::generate().to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("{year}-{month:02}.jsonl"));
+            std::fs::write(&path, "").unwrap();
+            std::fs::write(dir.join(format!("backup-{year}-{month:02}.jsonl")), "").unwrap();
+            let files = monthly_history_files_in_dir(&dir).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            let expected = if (1..=12).contains(&month) { vec![path] } else { vec![] };
+            assert_eq!(files, expected);
+        }
+    }
 }

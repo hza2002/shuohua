@@ -42,3 +42,14 @@ fn main() -> Result<()> {
     }
     daemon::run_smart_fallback()
 }
+
+/// Run each generated async case with its own tasks and virtual deadlines.
+#[cfg(test)]
+fn with_test_clock(case: impl std::future::Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(case);
+}

@@ -340,6 +340,53 @@ mod tests {
         assert!(outcome.error.is_none());
     }
 
+    #[test]
+    fn canceled_post_keeps_only_completed_steps_in_order() {
+        use crate::history::PipelineStepStatus as Status;
+        use proptest::prelude::*;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        proptest!(|(
+            segments in prop::collection::vec("[a-z文]{1,4}", 1..5),
+            successes in prop::collection::vec(any::<bool>(), 1..12),
+        )| {
+            let cancel = CancellationToken::new();
+            let mut processors: Vec<Box<dyn PostProcessor>> = Vec::new();
+            let mut text = segments.concat();
+            let mut expected = Vec::new();
+            for success in successes {
+                if success {
+                    processors.push(Box::new(AppendProcessor { name: "append", suffix: "!" }));
+                    text.push('!');
+                    expected.push((Status::Ok, Some(text.clone())));
+                } else {
+                    processors.push(Box::new(FailingProcessor));
+                    expected.push((Status::Error, None));
+                }
+            }
+            processors.push(Box::new(CancelOnReturnProcessor { cancel: cancel.clone() }));
+            expected.push((Status::Ok, Some(String::new())));
+            processors.push(Box::new(FailingProcessor));
+
+            let outcome = runtime.block_on(dispatch_with_post_chain(
+                &segments, false, &PostChain { name: "test".into(), processors }, 1_000,
+                DispatchContext {
+                    recording_id: "test",
+                    app_context: &post::AppContext::default(),
+                    overlay: None,
+                    cancel: CancelSignal::new(&cancel),
+                },
+            ));
+            prop_assert_eq!(outcome.status, HistoryStatus::Canceled);
+            prop_assert_eq!(outcome.final_text, segments.concat());
+            let steps: Vec<_> = outcome.pipeline.into_iter().map(|s| (s.status, s.text)).collect();
+            prop_assert_eq!(steps, expected);
+        });
+    }
+
     #[tokio::test]
     async fn cancel_after_post_completion_is_checked_before_dispatch() {
         let cancel = CancellationToken::new();
@@ -442,5 +489,60 @@ mod tests {
             }
         }
         assert_eq!(notices, ["LLM skipped: model not found"]);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_empty_sessions_are_never_classified_as_cancel(count in 0usize..32) {
+            crate::with_test_clock(async {
+                let chain = PostChain { name: "empty".into(), processors: Vec::new() };
+                let cancel = CancellationToken::new();
+                let app = post::AppContext::default();
+                let outcome = dispatch_with_post_chain(
+                    &vec![String::new(); count], false, &chain, 1000,
+                    DispatchContext {
+                        recording_id: "empty", app_context: &app, overlay: None,
+                        cancel: CancelSignal::new(&cancel),
+                    },
+                ).await;
+                assert_eq!(outcome.status, HistoryStatus::Empty);
+                assert!(outcome.pipeline.is_empty());
+                assert!(outcome.error.is_none());
+            });
+        }
+
+        #[test]
+        fn prop_cancel_preserves_exactly_the_completed_steps(
+            raw in "[a-z你好]{1,12}", count in 1usize..10,
+        ) {
+            crate::with_test_clock(async {
+                let started = Arc::new(Notify::new());
+                let mut chain = PostChain { name: "test".into(), processors: Vec::new() };
+                for _ in 0..count {
+                    chain.processors.push(Box::new(AppendProcessor { name: "append", suffix: "!" }));
+                }
+                chain.processors.push(Box::new(BlockingProcessor { started: started.clone() }));
+                let cancel = CancellationToken::new();
+                let segments = vec![raw.clone()];
+                let app = post::AppContext::default();
+                let result = dispatch_with_post_chain(
+                    &segments, false, &chain, 1000,
+                    DispatchContext {
+                        recording_id: "cancel", app_context: &app, overlay: None,
+                        cancel: CancelSignal::new(&cancel),
+                    },
+                );
+                let (outcome, ()) = tokio::join!(result, async {
+                    started.notified().await;
+                    cancel.cancel();
+                });
+                assert_eq!(outcome.status, HistoryStatus::Canceled);
+                assert_eq!(outcome.final_text, raw);
+                assert_eq!(outcome.pipeline.len(), count);
+                for (i, step) in outcome.pipeline.iter().enumerate() {
+                    assert_eq!(step.text.as_ref().unwrap(), &format!("{raw}{}", "!".repeat(i + 1)));
+                }
+            });
+        }
     }
 }

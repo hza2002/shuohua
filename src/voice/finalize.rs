@@ -252,6 +252,33 @@ mod tests {
 
     use crate::asr::types::AsrError;
 
+    async fn finish_events(
+        mut session: Box<dyn AsrSession>,
+        mut events: mpsc::Receiver<AsrEvent>,
+        control: &crate::voice::SessionControl,
+        budget_ms: u64,
+        state: &StateStore,
+    ) -> Result<FinalizeOutcome, HistoryError> {
+        finalize_provider_session(
+            &mut session,
+            &mut events,
+            &mut Vec::new(),
+            &mut None,
+            &mut String::new(),
+            &mut 0,
+            budget_ms,
+            control.cancel_signal(),
+            &mut None,
+            Instant::now(),
+            &mut Vec::new(),
+            &mut TranscriptDisplay::new(),
+            state,
+            "rec",
+            None,
+        )
+        .await
+    }
+
     struct NoopSession;
 
     #[async_trait]
@@ -525,5 +552,103 @@ mod tests {
             "observed ASR event timestamp must be captured during finalize, not recomputed later"
         );
         assert_eq!(*calls.lock().unwrap(), vec![(Vec::new(), true)]);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_provider_error_beats_later_eof_or_done(
+            reason in "[a-z你我]{1,32}", done in proptest::bool::ANY,
+        ) {
+            crate::with_test_clock(async {
+                let (tx, rx) = mpsc::channel(2);
+                let err = AsrError::Server(reason);
+                let expected = err.to_string();
+                tx.try_send(AsrEvent::Error { err }).unwrap();
+                if done {
+                    tx.try_send(AsrEvent::Done).unwrap();
+                }
+                drop(tx);
+                let control = crate::voice::SessionControl::new();
+                let error = finish_events(Box::new(NoopSession), rx, &control, 100, &StateStore::new())
+                    .await.unwrap_err();
+                assert_eq!(error.kind, "asr_error");
+                assert_eq!(error.msg, expected);
+            });
+        }
+
+        #[test]
+        fn prop_eof_without_done_is_never_success(
+            prefix in proptest::collection::vec("[a-z一二三]{1,8}", 0..12),
+        ) {
+            crate::with_test_clock(async {
+                let (tx, rx) = mpsc::channel(prefix.len() + 1);
+                for (seq, text) in prefix.into_iter().enumerate() {
+                    tx.try_send(AsrEvent::Partial { text, seq: seq as u64 }).unwrap();
+                }
+                drop(tx);
+                let control = crate::voice::SessionControl::new();
+                let error = finish_events(Box::new(NoopSession), rx, &control, 100, &StateStore::new())
+                    .await.unwrap_err();
+                assert_eq!(error.kind, "asr_stream_closed");
+            });
+        }
+
+        #[test]
+        fn prop_finalize_deadline_includes_last_send(budget_ms in 1u64..60000) {
+            crate::with_test_clock(async {
+                let (_tx, rx) = mpsc::channel(1);
+                let control = crate::voice::SessionControl::new();
+                let error = tokio::time::timeout(
+                    Duration::from_millis(budget_ms + 10),
+                    finish_events(Box::new(HangingFinalSendSession), rx, &control, budget_ms, &StateStore::new()),
+                ).await.expect("final send exceeded the finalize budget").unwrap_err();
+                assert_eq!(error.kind, "asr_timeout");
+            });
+        }
+
+        #[test]
+        fn prop_last_finalize_partial_remains_visible(
+            revisions in proptest::collection::vec("[a-z你好]{1,8}", 1..12),
+        ) {
+            crate::with_test_clock(async {
+                let state = StateStore::new();
+                state.set_recording("rec".into(), time::OffsetDateTime::UNIX_EPOCH);
+                let (tx, rx) = mpsc::channel(revisions.len() + 1);
+                for (seq, text) in revisions.iter().enumerate() {
+                    tx.try_send(AsrEvent::Partial { text: text.clone(), seq: seq as u64 }).unwrap();
+                }
+                let control = crate::voice::SessionControl::new();
+                let error = finish_events(Box::new(NoopSession), rx, &control, 100, &state).await.unwrap_err();
+                assert_eq!(error.kind, "asr_timeout");
+                assert_eq!(&state.snapshot().partial, revisions.last().unwrap());
+            });
+        }
+
+        #[test]
+        fn prop_stop_survives_finalize_until_idle(
+            before in 0u64..8, after in 0u64..8, repeats in 1usize..6,
+        ) {
+            crate::with_test_clock(async {
+                let (tx, rx) = mpsc::channel(1);
+                let control = crate::voice::SessionControl::new();
+                let state = StateStore::new();
+                let finalizing = finish_events(Box::new(NoopSession), rx, &control, 500, &state);
+                tokio::pin!(finalizing);
+                // Poll through the last send, then stop between two groups of partials.
+                assert!(futures_util::poll!(&mut finalizing).is_pending());
+                for seq in 0..=before + after {
+                    if seq == before {
+                        for _ in 0..repeats {
+                            control.request_stop();
+                        }
+                    }
+                    tx.try_send(AsrEvent::Partial { text: seq.to_string(), seq }).unwrap();
+                    assert!(futures_util::poll!(&mut finalizing).is_pending());
+                }
+                tx.try_send(AsrEvent::Done).unwrap();
+                assert_eq!(finalizing.await.unwrap(), FinalizeOutcome::Done);
+                assert!(futures_util::poll!(Box::pin(control.stopped())).is_ready());
+            });
+        }
     }
 }

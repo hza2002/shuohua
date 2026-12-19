@@ -504,4 +504,18 @@ mod tests {
         let twice = run(&f, &once).await;
         assert_eq!(twice, once);
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_edited_text_is_independent_of_stale_segments(
+            segments in proptest::collection::vec("[a-z一二三]{1,8}", 1..6),
+            edit in "[A-Z你我, ?！]{1,20}",
+        ) {
+            let mut input = PipelineText::new(segments.concat(), segments);
+            input.text = edit;
+            let actual = filter_zh_speech(&input, &[]);
+            input.segments.clear();
+            assert_eq!(actual, filter_zh_speech(&input, &[]));
+        }
+    }
 }

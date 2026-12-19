@@ -485,7 +485,11 @@ async fn check_llm_runtime(target: LlmRuntimeTarget) -> CheckStatus {
 }
 
 async fn check_uds() -> CheckStatus {
-    match tokio::time::timeout(DAEMON_STATUS_TIMEOUT, query_daemon_status()).await {
+    check_uds_at(&crate::ipc::server::default_socket_path()).await
+}
+
+async fn check_uds_at(socket: &std::path::Path) -> CheckStatus {
+    match tokio::time::timeout(DAEMON_STATUS_TIMEOUT, query_daemon_status(socket)).await {
         Ok(Ok(Some(status))) => {
             println!("{status}");
             CheckStatus::Ok
@@ -495,12 +499,7 @@ async fn check_uds() -> CheckStatus {
                 "daemon: {}",
                 tr(
                     "cli.doctor.daemon_not_running",
-                    &[(
-                        "socket",
-                        crate::ipc::server::default_socket_path()
-                            .display()
-                            .to_string()
-                    )]
+                    &[("socket", socket.display().to_string())]
                 )
             );
             CheckStatus::Warning
@@ -522,9 +521,8 @@ async fn check_uds() -> CheckStatus {
     }
 }
 
-async fn query_daemon_status() -> Result<Option<String>> {
-    let socket = crate::ipc::server::default_socket_path();
-    let mut client = match crate::ipc::client::IpcClient::connect(&socket).await {
+async fn query_daemon_status(socket: &std::path::Path) -> Result<Option<String>> {
+    let mut client = match crate::ipc::client::IpcClient::connect(socket).await {
         Ok(client) => client,
         Err(error) if crate::ipc::client::connect_error_is_absent(&error) => return Ok(None),
         Err(error) => return Err(error),
@@ -740,5 +738,23 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn uds_check_runs_inside_cli_runtime() {
         let _ = super::check_uds().await;
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_missing_daemon_is_a_warning_in_cli_runtime(name in "[a-z0-9]{1,12}") {
+            let socket = std::path::Path::new("/tmp").join(ulid::Ulid::generate().to_string()).join(name);
+            crate::with_test_clock(async {
+                assert_eq!(super::check_uds_at(&socket).await, super::CheckStatus::Warning);
+            });
+        }
+
+        #[test]
+        fn prop_invalid_socket_parent_is_an_error(name in "[a-z0-9]{1,12}") {
+            let socket = std::path::Path::new("/dev/null").join(name);
+            crate::with_test_clock(async {
+                assert_eq!(super::check_uds_at(&socket).await, super::CheckStatus::Error);
+            });
+        }
     }
 }

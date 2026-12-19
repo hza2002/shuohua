@@ -420,4 +420,37 @@ mod tests {
             }
         );
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_partial_bursts_leave_only_the_latest_revision(
+            revisions in proptest::collection::vec("[a-z一二三]{1,8}", 2..40),
+        ) {
+            let (handle, mut rx) = OverlayHandle::channel();
+            for text in &revisions {
+                handle.send(OverlayCmd::SetText { kind: TextKind::Partial, text: text.clone() });
+            }
+            assert!(matches!(rx.try_recv().unwrap(),
+                OverlayCmd::SetText { kind: TextKind::Partial, text } if &text == revisions.last().unwrap()));
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[test]
+        fn prop_state_changes_precede_coalesced_stats(
+            states in proptest::collection::vec(proptest::sample::select(vec![
+                OverlayState::Connecting, OverlayState::Recording, OverlayState::Stopping,
+            ]), 1..20),
+        ) {
+            let (handle, mut rx) = OverlayHandle::channel();
+            for (i, &state) in states.iter().enumerate() {
+                handle.send(OverlayCmd::SetState { state });
+                handle.send(OverlayCmd::SetStats { dur_ms: i as u64, words: i as u32 });
+            }
+            for &expected in &states {
+                assert!(matches!(rx.try_recv().unwrap(), OverlayCmd::SetState { state } if state == expected));
+            }
+            assert!(matches!(rx.try_recv().unwrap(),
+                OverlayCmd::SetStats { words, .. } if words as usize == states.len() - 1));
+        }
+    }
 }

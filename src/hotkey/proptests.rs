@@ -224,3 +224,77 @@ proptest! {
         prop_assert_eq!(emits, n_taps / 2);
     }
 }
+
+proptest::proptest! {
+    #[test]
+    fn prop_unknown_key_cannot_alias_a_binding(code in prop_oneof![0u16..0x8000, 0u16..=127], kind in key_event_kind()) {
+        let event = RawEvent { kind, key: Key::Unknown(code), mods: ModMask::empty() };
+        prop_assert_eq!(RawEvent::decode(event.encode()), Some(event));
+    }
+
+    #[test]
+    fn prop_cancel_wins_over_overlapping_modifier_tap(
+        modifier in prop::sample::select(super::combo::ModType::ALL.to_vec()),
+        side in prop::sample::select(vec![super::combo::Side::Left, super::combo::Side::Right]),
+        hold_ms in 1u64..500,
+    ) {
+        let trigger = format!("{}_{}", side.name(), modifier.name());
+        let bindings = super::Bindings::parse(&trigger, modifier.name(), "f19").unwrap();
+        let mut trackers = super::TrackerSet::new(&bindings);
+        let now = Instant::now();
+        let mut mods = ModMask::empty();
+        mods.set(modifier, side, true);
+        let down = RawEvent { kind: EventKind::FlagsChanged, key: Key::Modifier(modifier, side), mods };
+        let up = RawEvent { mods: ModMask::empty(), ..down };
+        prop_assert_eq!(trackers.on_event(down, now), None);
+        prop_assert_eq!(trackers.on_event(up, now + Duration::from_millis(hold_ms)), Some(super::HotkeyAction::Cancel));
+    }
+
+    #[test]
+    fn prop_shortcut_disqualifies_modifier_tap(
+        letter in proptest::char::range('a', 'z'),
+        hold_ms in 1u64..500,
+        modifier_cancels in any::<bool>(),
+    ) {
+        use super::combo::{ModType, Side};
+        use super::HotkeyAction;
+        let shortcut = format!("cmd+{letter}");
+        let (toggle, cancel, winner) = if modifier_cancels {
+            (shortcut.as_str(), "cmd", HotkeyAction::Toggle)
+        } else {
+            ("cmd", shortcut.as_str(), HotkeyAction::Cancel)
+        };
+        let bindings = super::Bindings::parse(toggle, cancel, "f19").unwrap();
+        let mut trackers = super::TrackerSet::new(&bindings);
+        let now = Instant::now();
+        let mut mods = ModMask::empty();
+        mods.set(ModType::Cmd, Side::Left, true);
+        let down = RawEvent { kind: EventKind::FlagsChanged, key: Key::Modifier(ModType::Cmd, Side::Left), mods };
+        let key = RawEvent { kind: EventKind::KeyDown, key: Key::Char(letter), mods };
+        let up = RawEvent { mods: ModMask::empty(), ..down };
+        prop_assert_eq!(trackers.on_event(down, now), None);
+        prop_assert_eq!(trackers.on_event(key, now), Some(winner));
+        prop_assert_eq!(trackers.on_event(up, now + Duration::from_millis(hold_ms)), None);
+    }
+
+    #[test]
+    fn prop_cancel_suppression_pairs_across_visibility_changes(
+        cycles in prop::collection::vec((any::<bool>(), any::<bool>(), any::<bool>()), 1..32),
+    ) {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let visible = Arc::new(AtomicBool::new(false));
+        let mut suppressor = Suppressor::new(pure_key_combo(F16));
+        suppressor.set_cancel(pure_key_combo(Key::Escape));
+        suppressor.set_on_screen(visible.clone());
+        let down = RawEvent { kind: EventKind::KeyDown, key: Key::Escape, mods: ModMask::empty() };
+        for (active, shown, next_shown) in cycles {
+            suppressor.set_cancel_active(active);
+            visible.store(shown, Ordering::Release);
+            prop_assert_eq!(suppressor.on_raw(down), active || shown);
+            visible.store(next_shown, Ordering::Release);
+            suppressor.set_cancel_active(!active);
+            prop_assert_eq!(suppressor.on_raw(RawEvent { kind: EventKind::KeyUp, ..down }), active || shown);
+        }
+    }
+
+}

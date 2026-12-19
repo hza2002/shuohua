@@ -210,4 +210,32 @@ mod tests {
             "failed to write template file /tmp/shuohua/config.toml"
         );
     }
+
+    #[test]
+    fn prop_template_conflict_leaves_export_untouched() {
+        use crate::config::template::{registry, theme_presets};
+        let paths: Vec<_> = registry()
+            .iter()
+            .map(|t| t.path)
+            .chain(theme_presets().iter().map(|t| t.path))
+            .collect();
+        for &conflict in &paths {
+            let dir = temp_dir();
+            let file = dir.join(conflict);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "existing").unwrap();
+            // Use a compiled catalog to avoid reparsing the locale for every field.
+            let result = write_templates(&dir, crate::i18n::Lang::ZhTW);
+            let contents = std::fs::read_to_string(&file).unwrap();
+            let written: Vec<_> = paths
+                .iter()
+                .copied()
+                .filter(|&p| dir.join(p).exists())
+                .collect();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(result.is_err());
+            assert_eq!(contents, "existing");
+            assert_eq!(written, [conflict]);
+        }
+    }
 }

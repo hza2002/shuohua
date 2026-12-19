@@ -791,4 +791,42 @@ mod tests {
             other => panic!("unexpected overlay command: {other:?}"),
         }
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_asr_timeout_overrides_dispatch_status(
+            msg in ".{0,40}", submitted in proptest::bool::ANY,
+        ) {
+            let error = HistoryError { kind: "asr_timeout".into(), msg };
+            let status = if submitted { HistoryStatus::Submitted } else { HistoryStatus::Error };
+            assert_eq!(history_status_for_completion(Some(&error), status), HistoryStatus::Timeout);
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+        #[test]
+        fn prop_contentless_completion_never_appends_history(
+            canceled in proptest::bool::ANY, error in proptest::option::of("[a-z]{1,16}"),
+        ) {
+            crate::with_test_clock(async {
+                let state = StateStore::new();
+                let (overlay, _rx) = OverlayHandle::channel();
+                let mut outcome = test_outcome(Vec::new(), state.clone(), overlay, canceled);
+                let failed = !canceled && error.is_some();
+                outcome.terminal_error = error.map(|msg| HistoryError { kind: "capture".into(), msg });
+                state.set_stopping(outcome.recording_id.clone());
+                let dir = std::env::temp_dir().join(ulid::Ulid::generate().to_string());
+                let history = HistoryService::with_dir(dir.clone());
+                let mut events = history.subscribe();
+                complete_recording(outcome, &SessionControl::new(), history).await;
+                if dir.exists() {
+                    std::fs::remove_dir_all(dir).unwrap();
+                }
+                assert!(events.try_recv().is_err(), "empty recording generated history");
+                let expected = if failed { crate::state::DaemonState::Error } else { crate::state::DaemonState::Idle };
+                assert_eq!(state.snapshot().state, expected);
+            });
+        }
+    }
 }

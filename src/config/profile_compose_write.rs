@@ -184,6 +184,7 @@ pub fn drop_invalid_overrides(path: &Path, invalid: &[(OverrideSection, String)]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::fs;
 
     fn temp_profile(body: &str) -> std::path::PathBuf {
@@ -194,6 +195,35 @@ mod tests {
     }
 
     const BASE: &str = "name = \"Default\"\n[asr]\ninstance = \"doubao\"\n[post]\nchain = [\"zh_filter\", \"deepseek\"]\n";
+
+    proptest! {
+        #[test]
+        fn appending_preserves_inline_post_chain(
+            mut chain in proptest::collection::vec("[a-z][a-z0-9_-]{0,7}", 1..8),
+        ) {
+            let p = temp_profile(&format!("post = {{ chain = {chain:?} }}\n[asr]\ninstance='apple'\n"));
+            add_chain_member(&p, "new_member").unwrap();
+            let after = fs::read_to_string(&p).unwrap();
+            fs::remove_file(p).unwrap();
+
+            chain.push("new_member".into());
+            prop_assert_eq!(crate::config::profile::parse(&after).unwrap().post.chain, chain);
+        }
+
+        #[test]
+        fn invalid_chain_move_preserves_file(index in 0_usize..3, bad in any::<i32>()) {
+            let mut members = vec!["'first'".to_owned(), "'second'".to_owned()];
+            members.insert(index, bad.to_string());
+            let before = format!("[asr]\ninstance='apple'\n[post]\nchain=[{}]\n", members.join(", "));
+            let p = temp_profile(&before);
+            let result = move_chain_member(&p, 0, MoveDir::Down);
+            let after = fs::read_to_string(&p).unwrap();
+            fs::remove_file(p).unwrap();
+
+            prop_assert!(result.is_err());
+            prop_assert_eq!(after, before);
+        }
+    }
 
     #[test]
     fn add_and_remove_chain_member_roundtrips() {

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::asr::types::{AsrError, AsrEvent, LanguageMode, SessionCtx};
+use crate::asr::types::{AsrError, AsrEvent, AsrSession, LanguageMode, SessionCtx};
 use crate::asr::AsrProvider;
 use crate::config::asr::instance::{resolve_instance_in_root, AsrInstance, AsrKind};
 use crate::config::asr::LocalVadMode;
@@ -146,17 +146,32 @@ impl ProviderSetup {
             },
             hotwords,
         };
-        let (mut session, mut events) = self.runtime.provider.open(ctx).await?;
+        let (session, events) = self.runtime.provider.open(ctx).await?;
+        Self::probe_session(
+            self.kind,
+            session,
+            events,
+            self.runtime.options.finalize_timeout_ms,
+        )
+        .await
+    }
+
+    async fn probe_session(
+        kind: AsrKind,
+        mut session: Box<dyn AsrSession>,
+        mut events: tokio::sync::mpsc::Receiver<AsrEvent>,
+        finalize_timeout_ms: u64,
+    ) -> Result<(), AsrError> {
         // Apple 的 helper 仅需结束帧。云端用 100ms 静音测试音频帧是否被接受。
-        let pcm: &[i16] = if self.kind == AsrKind::Apple {
+        let pcm: &[i16] = if kind == AsrKind::Apple {
             &[]
         } else {
             &[0; 1600]
         };
         session.send_pcm(pcm, true).await?;
-        let timeout = match self.kind {
+        let timeout = match kind {
             AsrKind::Aliyun => Duration::from_secs(12),
-            _ => Duration::from_millis(self.runtime.options.finalize_timeout_ms),
+            _ => Duration::from_millis(finalize_timeout_ms),
         };
         let done = tokio::time::timeout(timeout, async {
             while let Some(event) = events.recv().await {
@@ -168,14 +183,14 @@ impl ProviderSetup {
                     | AsrEvent::Final { .. } => {}
                 }
             }
-            let source = if self.kind == AsrKind::Apple {
+            let source = if kind == AsrKind::Apple {
                 "helper"
             } else {
                 "stream"
             };
             Err(AsrError::Protocol(format!(
                 "{} {source} closed before done",
-                self.kind.as_str()
+                kind.as_str()
             )))
         })
         .await

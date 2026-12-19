@@ -713,4 +713,26 @@ finalize_timeout_ms = 5000
             Some("zh-CN")
         );
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_only_selected_profile_ids_are_validated(
+            invalid in "[A-Z0-9_][a-z0-9_]{0,11}", invalid_default in proptest::bool::ANY,
+        ) {
+            let dir = Path::new("profiles");
+            let valid = "work".to_string();
+            let (default, named) = if invalid_default { (invalid, valid) } else { (valid, invalid) };
+            let routes = ProfileRouteCfg {
+                default, routes: [(named, vec!["editor".into()])].into_iter().collect(),
+            };
+            for (bundle, rejected) in [(None, invalid_default), (Some("editor"), !invalid_default)] {
+                let path = profile_path_for_routes(dir, &routes, bundle);
+                if rejected {
+                    assert!(path.is_err());
+                } else {
+                    assert_eq!(path.unwrap(), dir.join("work.toml"));
+                }
+            }
+        }
+    }
 }

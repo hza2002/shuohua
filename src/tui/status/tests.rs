@@ -154,3 +154,19 @@ fn live_speech_keeps_tail_for_wide_cjk_text() {
     assert!(text.ends_with("最新的部分"));
     assert!(display_width(&text) <= 16);
 }
+
+proptest::proptest! {
+    #[test]
+    fn prop_live_transcript_keeps_wide_tail_in_one_line(
+        width in 16usize..60, suffix in "[你我好]{1,6}",
+    ) {
+        let mut page = StatusPage::new();
+        page.segments = vec!["语音".repeat(width)];
+        page.partial = suffix.clone();
+        let lines = live_speech_lines(&page, &TuiTheme::default(), width, 1);
+        assert_eq!(lines.len(), 1);
+        let text: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.ends_with(&suffix), "{text}");
+        assert!(display_width(&text) <= width);
+    }
+}

@@ -760,4 +760,43 @@ mod tests {
         assert!(!message.contains(&"x".repeat(128)));
         assert!(!message.contains('\n'));
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_anthropic_preserves_provider_options(
+            budget in 1024u32..16384,
+            user_id in "[a-zA-Z0-9_]{1,24}",
+        ) {
+            let options = json!({"thinking": {"type": "enabled", "budget_tokens": budget}, "metadata": {"user_id": user_id}});
+            let cfg = LlmCleanupConfig {
+                name: "clean".into(),
+                format: ProviderFormat::Anthropic,
+                provider_name: "anthropic".into(),
+                base_url: "https://example.invalid".into(),
+                api_key: "secret".into(),
+                model: "model".into(),
+                extra_body: options.as_object().unwrap().clone(),
+                system_prompt: None,
+                prompt: "{{text}}".into(),
+            };
+            let body = build_anthropic_request(&cfg, "hello");
+            for (key, value) in &cfg.extra_body {
+                assert_eq!(&body[key], value);
+            }
+            assert!(body.get("api_key").is_none());
+        }
+
+        #[test]
+        fn prop_provider_errors_cannot_forge_log_lines(
+            status in 400u16..600,
+            detail in "[a-zA-Z一二三]{1,32}",
+            control in "[\\r\\n\\t]{1,8}",
+        ) {
+            let body = format!("{{\n  \"error\": {{\"message\": {}}}\n}}", json!(format!("bad{control}{detail}")));
+            let message = http_error_message("clean", "openai", "openai", status, &body);
+            assert!(!message.chars().any(char::is_control));
+            assert!(message.contains(&detail));
+            assert!(message.contains(&status.to_string()));
+        }
+    }
 }

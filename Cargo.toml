@@ -44,6 +44,7 @@ notify          = "8"
 ratatui         = "0.30"
 crossterm       = "0.29"
 libc            = "0.2"
+memchr          = "2"
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
 voice_activity_detector = "0.2.1"
@@ -124,6 +125,7 @@ toml = "1.1"
 default = []
 # Opt-in history read paths. See docs/architecture.md.
 history-stream = []
+history-reverse = []
 # Development-only tools. Do not enable in release builds.
 dev = []
 

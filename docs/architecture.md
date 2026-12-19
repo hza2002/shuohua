@@ -75,6 +75,7 @@ External edits 语义是 eventually consistent：watcher 事件或下一次 requ
 可选的 Cargo feature 默认关闭，去掉对应 feature 重新构建即可回退，无需迁移 history。
 
 - `history-stream` 让统计和清理预览逐行读取 JSONL。读取缓冲随最长行增长，统计桶和预览结果另计。删除重写仍严格校验每行，不能跳过损坏的尾行。
+- `history-reverse` 把分页和搜索的倒读块从 1 KiB 增至 16 KiB。两种模式都按字节查找换行符，跨块长行以倍增方式拼接，整行读完才校验 UTF-8。每个活跃的分片游标复用自己的缓冲区，归并时读完分片就释放文件和缓冲区。
 
 **跨平台**：AppKit/core-graphics/objc2 依赖只挂 macOS target。真做 Linux/Windows 时补各平台 sibling（`_darwin.rs` / `overlay/<platform>/`），在此之前不提前扩大 trait 面。
 

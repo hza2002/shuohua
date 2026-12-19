@@ -1,6 +1,7 @@
+mod page;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -11,12 +12,9 @@ use tokio::sync::broadcast;
 
 use crate::history::{
     assets, store, AudioAssetInfo, AudioDeleteResult, CleanupError, CleanupFilter, CleanupIssue,
-    CleanupPreview, CleanupResult, CleanupScope, CleanupWarning, DeleteResult, HistoryQuery,
-    HistoryRecord, DEFAULT_HISTORY_PAGE_LIMIT, MAX_HISTORY_PAGE_LIMIT,
+    CleanupPreview, CleanupResult, CleanupScope, CleanupWarning, DeleteResult, HistoryRecord,
 };
 use crate::trash::{system_trash, FileDeleter};
-
-const REVERSE_READ_CHUNK_SIZE: usize = 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AggregateStats {
@@ -396,17 +394,6 @@ impl HistoryService {
         };
         self.publish(events);
         snapshot
-    }
-
-    pub fn page(&self, query: HistoryQuery) -> Result<HistoryPageResult> {
-        let mut events = Vec::new();
-        let page = {
-            let mut inner = self.inner.lock().expect("history service lock poisoned");
-            reconcile_if_initialized(&mut inner, &mut events)?;
-            page_stable(&inner.dir, query, &inner.hooks)?
-        };
-        self.publish(events);
-        Ok(page)
     }
 
     pub fn audio(&self, id: &str) -> Result<AudioAssetInfo> {
@@ -1083,349 +1070,6 @@ fn validate_record(record: &HistoryRecord, path: &Path, line_no: usize) -> Resul
         );
     }
     Ok(())
-}
-
-#[derive(Debug, Clone)]
-struct PreparedHistoryQuery {
-    limit: usize,
-    before: Option<OffsetDateTime>,
-    before_id: Option<String>,
-    query: Option<String>,
-}
-
-impl PreparedHistoryQuery {
-    fn new(query: HistoryQuery) -> Result<Self> {
-        if query.before_id.is_some() && query.before.is_none() {
-            bail!("bad_command: before_id requires before");
-        }
-        Ok(Self {
-            limit: normalize_history_limit(query.limit),
-            before: query.before,
-            before_id: query.before_id,
-            query: query.query.map(|value| value.to_lowercase()),
-        })
-    }
-
-    fn includes(&self, record: &HistoryRecord) -> bool {
-        if let Some(before) = self.before {
-            if let Some(before_id) = self.before_id.as_deref() {
-                if record.started_at > before
-                    || (record.started_at == before && record.id.as_str() >= before_id)
-                {
-                    return false;
-                }
-            } else if record.started_at >= before {
-                return false;
-            }
-        }
-        self.query
-            .as_deref()
-            .is_none_or(|query| history_record_matches(record, query))
-    }
-}
-
-fn normalize_history_limit(limit: usize) -> usize {
-    if limit == 0 {
-        DEFAULT_HISTORY_PAGE_LIMIT
-    } else {
-        limit.min(MAX_HISTORY_PAGE_LIMIT)
-    }
-}
-
-fn page_stable(dir: &Path, query: HistoryQuery, hooks: &Hooks) -> Result<HistoryPageResult> {
-    let query = PreparedHistoryQuery::new(query)?;
-    let mut last_error = None;
-    for attempt in 0..2 {
-        hooks.before_scan_attempt();
-        let before = fingerprint_file_set(dir, hooks)?;
-        match page_once(dir, &before, &query, hooks) {
-            Ok(read) => {
-                if fingerprint_file_set(dir, hooks)? == before {
-                    return Ok(HistoryPageResult {
-                        records: read.records,
-                        matched: read.matched,
-                        stats: read.stats,
-                    });
-                }
-                last_error = Some("unstable history source during page read".to_string());
-            }
-            Err(error) => {
-                last_error = Some(error.to_string());
-                if attempt == 1 {
-                    break;
-                }
-            }
-        }
-    }
-    bail!(
-        "{}",
-        last_error.unwrap_or_else(|| "unstable history source during page read".to_string())
-    )
-}
-
-struct PageRead {
-    records: Vec<HistoryRecord>,
-    matched: Option<u64>,
-    stats: Option<AggregateStats>,
-}
-
-fn page_once(
-    dir: &Path,
-    fingerprint: &FileSetFingerprint,
-    query: &PreparedHistoryQuery,
-    hooks: &Hooks,
-) -> Result<PageRead> {
-    let mut cursors = Vec::new();
-    let mut heap = std::collections::BinaryHeap::new();
-
-    for entry in &fingerprint.0 {
-        let mut cursor = ShardCursor::new(dir.join(&entry.name), hooks.clone())?;
-        if let Some(record) = cursor.next_matching(query)? {
-            heap.push(HeapEntry {
-                key: RecordKey::from(&record),
-                cursor_index: cursors.len(),
-                record,
-            });
-        }
-        cursors.push(cursor);
-    }
-
-    let mut records = Vec::with_capacity(query.limit);
-    let mut matched = query.query.as_ref().map(|_| 0u64);
-    let mut stats = query.query.as_ref().map(|_| AggregateStats::default());
-    while query.query.is_some() || records.len() < query.limit {
-        let Some(entry) = heap.pop() else {
-            break;
-        };
-        let cursor_index = entry.cursor_index;
-        if let Some(matched) = &mut matched {
-            *matched = matched.saturating_add(1);
-        }
-        if let Some(stats) = &mut stats {
-            stats.add_record(&entry.record);
-        }
-        if records.len() < query.limit {
-            records.push(entry.record);
-        }
-        if let Some(record) = cursors[cursor_index].next_matching(query)? {
-            heap.push(HeapEntry {
-                key: RecordKey::from(&record),
-                cursor_index,
-                record,
-            });
-        }
-    }
-
-    Ok(PageRead {
-        records,
-        matched,
-        stats,
-    })
-}
-
-struct ShardCursor {
-    path: PathBuf,
-    reader: ReverseLineReader,
-    hooks: Hooks,
-    last_key: Option<RecordKey>,
-}
-
-impl ShardCursor {
-    fn new(path: PathBuf, hooks: Hooks) -> Result<Self> {
-        Ok(Self {
-            reader: ReverseLineReader::open(&path)?,
-            path,
-            hooks,
-            last_key: None,
-        })
-    }
-
-    fn next_matching(&mut self, query: &PreparedHistoryQuery) -> Result<Option<HistoryRecord>> {
-        while let Some(line) = self.reader.next_line()? {
-            self.hooks.after_read_file();
-            if line.bytes.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            let line_str = match std::str::from_utf8(&line.bytes) {
-                Ok(value) => value,
-                Err(error) if line.is_final_unterminated => {
-                    tracing::warn!(
-                        path = %self.path.display(),
-                        error = %error,
-                        "ignoring truncated final history line"
-                    );
-                    continue;
-                }
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("parse history line in {}", self.path.display()));
-                }
-            };
-            let record: HistoryRecord = match serde_json::from_str(line_str) {
-                Ok(record) => record,
-                Err(error) if line.is_final_unterminated => {
-                    tracing::warn!(
-                        path = %self.path.display(),
-                        error = %error,
-                        "ignoring truncated final history line"
-                    );
-                    continue;
-                }
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("parse history line in {}", self.path.display()));
-                }
-            };
-            validate_record(&record, &self.path, 0)?;
-            let key = RecordKey::from(&record);
-            if self.last_key.as_ref().is_some_and(|last| &key > last) {
-                bail!(
-                    "history records are not monotonic by (started_at,id) in {}",
-                    self.path.display()
-                );
-            }
-            self.last_key = Some(key);
-            if query.includes(&record) {
-                return Ok(Some(record));
-            }
-        }
-        Ok(None)
-    }
-}
-
-struct ReverseLine {
-    bytes: Vec<u8>,
-    is_final_unterminated: bool,
-}
-
-struct ReverseLineReader {
-    file: fs::File,
-    position: u64,
-    buffer: Vec<u8>,
-    yielded_tail: bool,
-    file_ends_with_newline: bool,
-}
-
-impl ReverseLineReader {
-    fn open(path: &Path) -> Result<Self> {
-        let mut file =
-            fs::File::open(path).with_context(|| format!("read history {}", path.display()))?;
-        let len = file
-            .metadata()
-            .with_context(|| format!("stat history {}", path.display()))?
-            .len();
-        let file_ends_with_newline = if len == 0 {
-            true
-        } else {
-            file.seek(SeekFrom::Start(len - 1))
-                .with_context(|| format!("seek history {}", path.display()))?;
-            let mut byte = [0u8; 1];
-            file.read_exact(&mut byte)
-                .with_context(|| format!("read history {}", path.display()))?;
-            byte[0] == b'\n'
-        };
-        Ok(Self {
-            file,
-            position: len,
-            buffer: Vec::new(),
-            yielded_tail: false,
-            file_ends_with_newline,
-        })
-    }
-
-    fn next_line(&mut self) -> Result<Option<ReverseLine>> {
-        loop {
-            if let Some(index) = self.buffer.iter().rposition(|byte| *byte == b'\n') {
-                let bytes = self.buffer[index + 1..].to_vec();
-                self.buffer.truncate(index);
-                let is_final_unterminated = !self.yielded_tail && !self.file_ends_with_newline;
-                self.yielded_tail = true;
-                return Ok(Some(ReverseLine {
-                    bytes,
-                    is_final_unterminated,
-                }));
-            }
-            if self.position == 0 {
-                if self.buffer.is_empty() {
-                    return Ok(None);
-                }
-                let bytes = std::mem::take(&mut self.buffer);
-                let is_final_unterminated = !self.yielded_tail && !self.file_ends_with_newline;
-                self.yielded_tail = true;
-                return Ok(Some(ReverseLine {
-                    bytes,
-                    is_final_unterminated,
-                }));
-            }
-
-            let read_len = self.position.min(REVERSE_READ_CHUNK_SIZE as u64) as usize;
-            self.position -= read_len as u64;
-            self.file
-                .seek(SeekFrom::Start(self.position))
-                .context("seek history chunk")?;
-            let mut chunk = vec![0; read_len];
-            self.file
-                .read_exact(&mut chunk)
-                .context("read history chunk")?;
-            chunk.extend_from_slice(&self.buffer);
-            self.buffer = chunk;
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct RecordKey {
-    started_at: OffsetDateTime,
-    id: String,
-}
-
-impl From<&HistoryRecord> for RecordKey {
-    fn from(record: &HistoryRecord) -> Self {
-        Self {
-            started_at: record.started_at,
-            id: record.id.clone(),
-        }
-    }
-}
-
-struct HeapEntry {
-    key: RecordKey,
-    cursor_index: usize,
-    record: HistoryRecord,
-}
-
-impl PartialEq for HeapEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.cursor_index == other.cursor_index
-    }
-}
-
-impl Eq for HeapEntry {}
-
-impl PartialOrd for HeapEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for HeapEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.key
-            .cmp(&other.key)
-            .then_with(|| self.cursor_index.cmp(&other.cursor_index))
-    }
-}
-
-fn history_record_matches(record: &HistoryRecord, query: &str) -> bool {
-    let haystack = [
-        record.id.as_str(),
-        record.app.as_deref().unwrap_or_default(),
-        record.asr.text.as_str(),
-        &record.text,
-    ]
-    .join("\n")
-    .to_lowercase();
-    haystack.contains(query)
 }
 
 fn add_record_to_index(index: &mut Index, record: &HistoryRecord) {
@@ -2416,6 +2060,39 @@ mod tests {
         assert_eq!(stats.asr_duration_ms, 3000);
         assert_eq!(stats.asr_audio_ms, 3000);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn query_cursor_limits_records_but_preserves_match_totals() {
+        let dir = temp_dir("page-query-cursor");
+        let at = datetime!(2026-06-10 12:00 UTC);
+        write_line(&dir, record("a", at, "Rust"));
+        write_line(&dir, record("b", at, "Rust two"));
+        write_line(&dir, record("c", at, "other"));
+        let service =
+            HistoryService::with_test_hooks(dir.clone(), offset!(+0), TestHooks::default());
+        let query = HistoryQuery {
+            limit: 1,
+            query: Some("rust".into()),
+            ..Default::default()
+        };
+        for (cursor, expected) in [
+            (Some("b"), &["a"][..]),
+            (None, &["b"][..]),
+            (Some("a"), &[][..]),
+        ] {
+            let page = service
+                .page(HistoryQuery {
+                    before: cursor.map(|_| at),
+                    before_id: cursor.map(str::to_owned),
+                    ..query.clone()
+                })
+                .unwrap();
+            assert_ids(&page, expected);
+            assert_eq!(page.matched, Some(2));
+            assert_eq!(page.stats.unwrap().words, 3);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

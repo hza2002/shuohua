@@ -1,6 +1,7 @@
 mod assets;
 mod jsonl;
 mod model;
+mod reverse;
 pub(crate) mod stats;
 pub(crate) mod store;
 mod watcher;

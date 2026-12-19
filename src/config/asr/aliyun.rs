@@ -1,9 +1,9 @@
 use serde::Deserialize;
 use toml::value::Table;
 
+use super::instance::AsrKind;
+use super::{default_finalize_timeout_ms, default_open_timeout_ms};
 use crate::config::asr::LocalVadMode;
-use crate::config::schema::{self, SchemaId};
-use crate::config::spec::validate_value;
 
 const FUN_LANGUAGES: &[&str] = &[
     "zh", "en", "ja", "ko", "vi", "th", "id", "ms", "tl", "hi", "ar", "fr", "de", "es", "pt", "ru",
@@ -48,11 +48,11 @@ pub struct AliyunConfig {
     pub max_sentence_silence: u64,
     #[serde(default)]
     pub multi_threshold_mode_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "super::default_true")]
     pub heartbeat: bool,
     #[serde(default)]
     pub speech_noise_threshold: Option<f64>,
-    #[serde(default = "default_local_vad")]
+    #[serde(default = "super::default_cloud_vad")]
     pub local_vad: LocalVadMode,
     #[serde(default = "default_open_timeout_ms")]
     pub open_timeout_ms: u64,
@@ -76,53 +76,12 @@ fn default_max_sentence_silence() -> u64 {
     1300
 }
 
-fn default_true() -> bool {
-    true
-}
-
-fn default_local_vad() -> LocalVadMode {
-    LocalVadMode::Auto
-}
-
-fn default_open_timeout_ms() -> u64 {
-    12_000
-}
-
-fn default_finalize_timeout_ms() -> u64 {
-    12_000
-}
-
 impl AliyunConfig {
     pub(crate) fn from_path_with_overrides(
         path: &std::path::Path,
         overrides: Option<&Table>,
     ) -> anyhow::Result<Self> {
-        let body = std::fs::read_to_string(path).map_err(|e| {
-            anyhow::anyhow!(
-                "aliyun config not found at {}: {e}\nhint: create {} and fill in api_key/workspace_id",
-                path.display(),
-                path.display(),
-            )
-        })?;
-        let mut value: toml::Value =
-            toml::from_str(&body).map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
-        if let Some(overrides) = overrides {
-            let table = value.as_table_mut().ok_or_else(|| {
-                anyhow::anyhow!("parse {}: expected top-level TOML table", path.display())
-            })?;
-            for (key, value) in overrides {
-                table.insert(key.clone(), value.clone());
-            }
-        }
-        crate::config::main::reject_schema_diagnostics(validate_value(
-            &schema::spec_for(SchemaId::AsrAliyun),
-            &value,
-        ))
-        .map_err(|e| anyhow::anyhow!("validate {}: {e}", path.display()))?;
-
-        let mut cfg: Self = value
-            .try_into()
-            .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
+        let mut cfg: Self = super::load_config(AsrKind::Aliyun, path, overrides)?;
         cfg.api_key = cfg.api_key.trim().to_string();
         cfg.workspace_id = cfg.workspace_id.trim().to_string();
         cfg.model = cfg.model.trim().to_string();

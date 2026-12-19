@@ -1,9 +1,9 @@
 use serde::Deserialize;
 use toml::value::Table;
 
+use super::instance::AsrKind;
+pub(crate) use super::{default_finalize_timeout_ms, default_open_timeout_ms};
 use crate::config::asr::LocalVadMode;
-use crate::config::schema::{self, SchemaId};
-use crate::config::spec::validate_value;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DoubaoConfig {
@@ -19,12 +19,12 @@ pub struct DoubaoConfig {
     /// 优先级：本字段 > `SessionCtx.language`（voice 层目前固定 Multilingual）。
     #[serde(default)]
     pub language: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default = "super::default_true")]
     pub enable_itn: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "super::default_true")]
     pub enable_punc: bool,
     /// 服务端去口语词。我们本地 PostProcessor 也做一遍，双重保险。
-    #[serde(default = "default_true")]
+    #[serde(default = "super::default_true")]
     pub enable_ddc: bool,
     /// 实验：StreamMode。0=流式 I/O，1=流式输入一次性输出，2=双向流式优化（火山推荐）。
     /// `None` = 不发字段走服务端默认。直连 WS 是否支持未文档化，实测中。
@@ -36,7 +36,7 @@ pub struct DoubaoConfig {
     #[serde(default)]
     pub ai_vad: Option<bool>,
     /// 本 provider 对本地 VAD 的覆盖策略。`auto` 跟随全局 `[voice.vad].backend`。
-    #[serde(default = "default_local_vad")]
+    #[serde(default = "super::default_cloud_vad")]
     pub local_vad: LocalVadMode,
     /// 打开 ASR session（WebSocket 建连/鉴权/初始化）的最长等待时间（毫秒）。
     /// 这是 voice 层消费的 provider runtime option，不是豆包协议字段。
@@ -53,54 +53,11 @@ pub(crate) fn default_resource_id() -> String {
     "volc.seedasr.sauc.duration".into()
 }
 
-pub(crate) fn default_local_vad() -> LocalVadMode {
-    LocalVadMode::Auto
-}
-
-fn default_true() -> bool {
-    true
-}
-
-pub(crate) fn default_open_timeout_ms() -> u64 {
-    12_000
-}
-
-pub(crate) fn default_finalize_timeout_ms() -> u64 {
-    // 12s 取自 openless 实测经验值；正常情况下 < 1s 就能拿到 Done，这是给罕见
-    // server 长尾留的 budget。改协议（带 sequence）之后应该几乎不会触发。
-    12_000
-}
-
 pub(crate) fn load_config_with_overrides_from_path(
     path: &std::path::Path,
     overrides: Option<&Table>,
 ) -> anyhow::Result<DoubaoConfig> {
-    let body = std::fs::read_to_string(path).map_err(|e| {
-        anyhow::anyhow!(
-            "doubao config not found at {}: {e}\n\
-             hint: create {} and fill in app_key/access_key",
-            path.display(),
-            path.display(),
-        )
-    })?;
-    let mut value: toml::Value =
-        toml::from_str(&body).map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
-    if let Some(overrides) = overrides {
-        let table = value.as_table_mut().ok_or_else(|| {
-            anyhow::anyhow!("parse {}: expected top-level TOML table", path.display())
-        })?;
-        for (key, value) in overrides {
-            table.insert(key.clone(), value.clone());
-        }
-    }
-    crate::config::main::reject_schema_diagnostics(validate_value(
-        &schema::spec_for(SchemaId::AsrDoubao),
-        &value,
-    ))
-    .map_err(|e| anyhow::anyhow!("validate {}: {e}", path.display()))?;
-    let mut cfg: DoubaoConfig = value
-        .try_into()
-        .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
+    let mut cfg: DoubaoConfig = super::load_config(AsrKind::Doubao, path, overrides)?;
     // 控制台复制粘贴常带首尾空格，进协议帧前裁掉，避免 401。
     cfg.app_key = cfg.app_key.trim().to_string();
     cfg.access_key = cfg.access_key.trim().to_string();

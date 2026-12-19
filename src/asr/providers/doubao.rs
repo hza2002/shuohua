@@ -473,11 +473,9 @@ async fn handle_response(
         if frame.is_last {
             drift.check_final(&result.text);
             if !result.text.is_empty() {
-                let _ = evt_tx
-                    .send(AsrEvent::Final {
-                        text: result.text.clone(),
-                    })
-                    .await;
+                // 末帧的全文已包含未标 definite 的尾句，不能再发送同帧 Partial。
+                let _ = evt_tx.send(AsrEvent::Final { text: result.text }).await;
+                return ResponseAction::Done;
             }
         }
         // Partial 只取尾巴：result.text 是 cumulative 全文，会与已 emit 的
@@ -1046,6 +1044,43 @@ access_key = "sk"
         assert!(matches!(rx.recv().await, Some(AsrEvent::Segment { text, .. }) if text == "世界"));
         assert!(matches!(rx.recv().await, Some(AsrEvent::Final { text }) if text == "你好，世界"));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn last_frame_uses_partial_tail_only_when_final_text_is_empty() {
+        for full_text in ["你好，世界", ""] {
+            let body = json!({"result": {
+                "text": full_text,
+                "utterances": [
+                    {"text": "你好", "definite": true},
+                    {"text": "世界", "definite": false}
+                ]
+            }})
+            .to_string();
+            let mut data = vec![0x11, 0x92, 0x10, 0];
+            data.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            data.extend_from_slice(body.as_bytes());
+            let (tx, mut rx) = mpsc::channel(8);
+            let action = handle_response(
+                &data,
+                Instant::now(),
+                &mut 0,
+                &mut DriftProbe::new(),
+                &mut 0,
+                &tx,
+            )
+            .await;
+            assert!(matches!(action, ResponseAction::Done));
+            assert!(matches!(rx.try_recv(), Ok(AsrEvent::Segment { text, .. }) if text == "你好"));
+            if full_text.is_empty() {
+                assert!(
+                    matches!(rx.try_recv(), Ok(AsrEvent::Partial { text, .. }) if text == "世界")
+                );
+            } else {
+                assert!(matches!(rx.try_recv(), Ok(AsrEvent::Final { text }) if text == full_text));
+            }
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]

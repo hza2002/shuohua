@@ -23,7 +23,7 @@
 
 - `Partial{text,seq}`：当前 utterance 尾巴，被后续 Partial 覆盖。
 - `Segment{text,started_at,ended_at}`：句末（server VAD 或 is_last 后）。直接 concat 即最终文本——provider 保证段间无需分隔符（Doubao 自带句末标点；不自带的在 adapter 内部补）。
-- `Final{text}`：可选 session 最终全文。
+- `Final{text}`：可选 session 最终全文。豆包末帧有非空全文时，以 `Final` 结束文本事件，不再追加同帧的未确认尾句。全文为空时仍按原有规则保留 `Partial`。
 - `Error{err}`：不混进 `Result`，让 voice 决定降级。`AsrError::Canceled` voice 静默处理，不报 stderr/不发 error overlay。
 - `Done`：session 终结。
 
@@ -48,7 +48,7 @@
 5. 在 `src/asr/providers/mod.rs` 的 `ProviderSetup::load` 添加 `AsrKind::Whisper` 分支。录音、doctor 和 TUI 共用这个构造入口。显式连通性检查的探测帧、收口超时与提示由 `ProviderSetup` 统一处理。
 6. 在 `src/config/template/registry.rs` 注册一个 `kind: TemplateKind::Asr` 的模板（`asr/<name>`），否则 TUI 的 `asr_kind_ids()`（由 `asr_templates()` 生成）不会列出该 type，创建表单也无法选它。
 7. canonical 输入是 `send_pcm(&[i16])`（16kHz mono s16le）；provider 内部自行转目标格式。
-8. `open_timeout_ms` / `finalize_timeout_ms` 是 provider 私有默认（Doubao 12s/12s、Apple 5s/5s）；它们是 voice 层消费的 provider runtime option，不是协议字段。
+8. `open_timeout_ms` 和 `finalize_timeout_ms` 由 provider 提供默认值（Doubao 12s/12s、Apple 5s/5s）。录音和显式连通性检查都按这两个配置分别限制建连和等待收尾的时间。TUI 连通性检查另有 15s 的整体上限。
 9. `hotwords` 是 `Vec<String>`，provider 自由解释；不支持就静默忽略（`caps().hotwords=false`，doctor 提示）。
 10. 实现文件顶部 `//!` 放官方协议/SDK 链接，quirk 写代码注释，不进本文档。
 

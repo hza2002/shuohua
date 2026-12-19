@@ -146,7 +146,12 @@ impl ProviderSetup {
             },
             hotwords,
         };
-        let (session, events) = self.runtime.provider.open(ctx).await?;
+        let (session, events) = tokio::time::timeout(
+            Duration::from_millis(self.runtime.options.open_timeout_ms),
+            self.runtime.provider.open(ctx),
+        )
+        .await
+        .map_err(|_| AsrError::OpenTimeout)??;
         Self::probe_session(
             self.kind,
             session,
@@ -168,12 +173,10 @@ impl ProviderSetup {
         } else {
             &[0; 1600]
         };
-        session.send_pcm(pcm, true).await?;
-        let timeout = match kind {
-            AsrKind::Aliyun => Duration::from_secs(12),
-            _ => Duration::from_millis(finalize_timeout_ms),
-        };
-        let done = tokio::time::timeout(timeout, async {
+        tokio::time::timeout(SESSION_IO_TIMEOUT, session.send_pcm(pcm, true))
+            .await
+            .map_err(|_| AsrError::TransportTimeout)??;
+        let done = tokio::time::timeout(Duration::from_millis(finalize_timeout_ms), async {
             while let Some(event) = events.recv().await {
                 match event {
                     AsrEvent::Done => return Ok(()),
@@ -194,10 +197,11 @@ impl ProviderSetup {
             )))
         })
         .await
-        .map_err(|_| AsrError::Timeout);
-        let close_result = session.close().await;
-        done??;
-        close_result
+        .unwrap_or(Err(AsrError::Timeout));
+        let closed = tokio::time::timeout(SESSION_IO_TIMEOUT, session.close())
+            .await
+            .unwrap_or(Err(AsrError::TransportTimeout));
+        done.and(closed)
     }
 }
 
@@ -293,6 +297,87 @@ mod tests {
         let root = std::env::temp_dir().join(format!("shuohua-build-{}", ulid::Ulid::generate()));
         let error = expect_err(build_in_root(&root, "BadName", &toml::value::Table::new()));
         assert!(error.contains("lowercase letter first"), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runtime_probe_applies_the_open_deadline_before_waiting_for_done() {
+        struct SlowOpen;
+        #[async_trait::async_trait]
+        impl AsrProvider for SlowOpen {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            fn caps(&self) -> crate::asr::types::Caps {
+                unreachable!()
+            }
+            async fn open(
+                &self,
+                _ctx: SessionCtx,
+            ) -> Result<(Box<dyn AsrSession>, tokio::sync::mpsc::Receiver<AsrEvent>), AsrError>
+            {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Err(AsrError::Quota)
+            }
+        }
+        let setup = ProviderSetup {
+            runtime: ProviderRuntime {
+                provider: Arc::new(SlowOpen),
+                options: ProviderOptions {
+                    local_vad: LocalVadMode::Off,
+                    open_timeout_ms: 1000,
+                    finalize_timeout_ms: 2000,
+                },
+            },
+            kind: AsrKind::Tencent,
+            notice: None,
+        };
+        let start = tokio::time::Instant::now();
+        let result = setup.check_runtime(vec![]).await;
+        assert!(matches!(result, Err(AsrError::OpenTimeout)), "{result:?}");
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runtime_probe_bounds_io_and_uses_the_configured_aliyun_finalize_deadline() {
+        struct SlowSession {
+            stall_send: bool,
+            stall_close: bool,
+        }
+        #[async_trait::async_trait]
+        impl AsrSession for SlowSession {
+            async fn send_pcm(&mut self, pcm: &[i16], is_last: bool) -> Result<(), AsrError> {
+                assert!(is_last && pcm.len() == 1600);
+                if self.stall_send {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+                Ok(())
+            }
+            async fn close(self: Box<Self>) -> Result<(), AsrError> {
+                if self.stall_close {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+                Ok(())
+            }
+        }
+        for (stall_send, stall_close) in [(false, false), (true, false), (false, true)] {
+            let session = Box::new(SlowSession {
+                stall_send,
+                stall_close,
+            });
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            if stall_close {
+                tx.try_send(AsrEvent::Done).unwrap();
+            }
+            let start = tokio::time::Instant::now();
+            let result = ProviderSetup::probe_session(AsrKind::Aliyun, session, rx, 3000).await;
+            if stall_send || stall_close {
+                assert!(matches!(result, Err(AsrError::TransportTimeout)));
+                assert_eq!(start.elapsed(), SESSION_IO_TIMEOUT);
+            } else {
+                assert!(matches!(result, Err(AsrError::Timeout)));
+                assert_eq!(start.elapsed(), Duration::from_secs(3));
+            }
+        }
     }
 
     #[tokio::test]

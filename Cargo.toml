@@ -126,6 +126,7 @@ default = []
 # Opt-in history read paths. See docs/architecture.md.
 history-stream = []
 history-reverse = []
+history-incremental = []
 # Development-only tools. Do not enable in release builds.
 dev = []
 

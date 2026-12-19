@@ -199,11 +199,14 @@ impl DirtySet {
     }
 }
 
-#[derive(Clone)]
+type HourlyStats = BTreeMap<LocalHour, AggregateStats>;
+
 struct Index {
     offset: UtcOffset,
     total: AggregateStats,
-    hourly: BTreeMap<LocalHour, AggregateStats>,
+    hourly: HourlyStats,
+    // 只保存稳定扫描过的分片，追加成功时不为旧统计换上新指纹。
+    shards: BTreeMap<FileFingerprintEntry, Arc<HourlyStats>>,
     fingerprints: FileSetFingerprint,
 }
 
@@ -238,6 +241,8 @@ struct LocalHour {
 #[derive(Clone, Default)]
 struct Hooks {
     before_list: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    after_append: Option<Arc<dyn Fn() + Send + Sync>>,
     before_scan_attempt: Option<Arc<dyn Fn() + Send + Sync>>,
     after_read_file: Option<Arc<dyn Fn() + Send + Sync>>,
     before_history_delete_rename: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -428,7 +433,7 @@ impl HistoryService {
                     hooks.before_history_delete_rename();
                 })?;
             if outcome.deleted {
-                let scan = scan_stable(&inner.dir, inner.local_offset, &inner.hooks)?;
+                let scan = scan_stable(&inner)?;
                 apply_scan_outcome(&mut inner, scan);
                 events.push(HistoryEvent::Changed);
             }
@@ -598,7 +603,7 @@ impl HistoryService {
             result.deleted = deleted_ids.len() as u64;
             result.missing = (safe_ids.len().saturating_sub(deleted_ids.len())) as u64;
             if !deleted_ids.is_empty() {
-                let scan = scan_stable(&inner.dir, inner.local_offset, &inner.hooks)?;
+                let scan = scan_stable(&inner)?;
                 apply_scan_outcome(&mut inner, scan);
                 events.push(HistoryEvent::Changed);
             }
@@ -648,33 +653,18 @@ impl HistoryService {
         {
             let mut inner = self.inner.lock().expect("history service lock poisoned");
             reconcile_if_initialized(&mut inner, &mut events)?;
-            store::append_record(
-                &store::path_for_month_in_dir(&inner.dir, record.started_at),
-                &record,
-            )?;
-            let new_fingerprints = if matches!(inner.state, IndexState::Ready(_)) {
-                Some(fingerprint_file_set(&inner.dir, &inner.hooks)?)
-            } else {
-                None
-            };
-            if let (IndexState::Ready(index), Some(new_fingerprints)) =
-                (&mut inner.state, new_fingerprints)
+            let path = store::path_for_month_in_dir(&inner.dir, record.started_at);
+            store::append_record(&path, &record)?;
+            #[cfg(test)]
+            if let Some(hook) = &inner.hooks.after_append {
+                hook();
+            }
+            // 写入成功后只记录本月的 watcher 回声。即使此时取指纹失败，
+            // 记录也已落盘，后续请求会重新核对，不能将其误报为追加失败。
+            if let (Some(name), Ok(Some(fp))) =
+                (month_file_name(&path), fingerprint_optional_path(&path))
             {
-                add_record_to_index(index, &record);
-                index.fingerprints = new_fingerprints.clone();
-                inner.observed = new_fingerprints;
-                inner.dirty.clear();
-                inner.failed = None;
-            } else {
-                let name = store::path_for_month_in_dir(&inner.dir, record.started_at)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .map(str::to_string);
-                if let Some(name) = name {
-                    if let Ok(fingerprint) = fingerprint_optional_path(&inner.dir.join(&name)) {
-                        update_observed_entry(&mut inner.observed, name, fingerprint);
-                    }
-                }
+                update_observed_entry(&mut inner.observed, name, Some(fp));
             }
             events.push(HistoryEvent::Appended(Box::new(record)));
         }
@@ -774,12 +764,15 @@ fn ensure_index<'a>(
     }
 
     if matches!(inner.state, IndexState::Uninitialized) {
-        apply_scan_outcome(
-            inner,
-            scan_stable(&inner.dir, inner.local_offset, &inner.hooks)?,
-        );
+        apply_scan_outcome(inner, scan_stable(inner)?);
     } else {
         reconcile_if_initialized(inner, events)?;
+        // 相同长度的外部改写可能与自身追加重叠。只有统计请求才需要
+        // 重新校验写过的分片，连续追加和普通分页不必反复扫描。
+        if matches!(&inner.state, IndexState::Ready(index) if index.fingerprints != inner.observed)
+        {
+            apply_scan_outcome(inner, scan_stable(inner)?);
+        }
     }
 
     Ok(match &inner.state {
@@ -839,22 +832,18 @@ fn reconcile_if_initialized(
     {
         return Ok(());
     }
-    let indexed = match &inner.state {
-        IndexState::Ready(index)
-        | IndexState::Stale {
-            last_valid: index, ..
-        } => Some(&index.fingerprints),
-        IndexState::Unavailable { .. } | IndexState::Uninitialized => None,
-    };
-    if inner.dirty.is_empty() && indexed.is_some_and(|fingerprint| *fingerprint == current) {
+    if inner.dirty.is_empty()
+        && matches!(inner.state, IndexState::Ready(_))
+        && inner.observed == current
+    {
         return Ok(());
     }
     let retrying_failed_fingerprint = inner.failed.is_some();
+    let outcome = scan_stable(inner)?;
     if inner.dirty.is_empty() {
         inner.dirty.mark_all();
         events.push(HistoryEvent::Changed);
     }
-    let outcome = scan_stable(&inner.dir, inner.local_offset, &inner.hooks)?;
     apply_scan_outcome(inner, outcome);
     if retrying_failed_fingerprint {
         events.push(HistoryEvent::Changed);
@@ -902,20 +891,22 @@ enum ScanOutcome {
     },
 }
 
-fn scan_stable(dir: &Path, offset: UtcOffset, hooks: &Hooks) -> Result<ScanOutcome> {
+fn scan_stable(inner: &ServiceInner) -> Result<ScanOutcome> {
+    let dir = &inner.dir;
+    let hooks = &inner.hooks;
     let mut last_fingerprint = FileSetFingerprint(Vec::new());
     let mut last_error = None;
     for attempt in 0..2 {
         hooks.before_scan_attempt();
         let before = fingerprint_file_set(dir, hooks)?;
         last_fingerprint = before.clone();
-        match scan_once(dir, offset, &before, hooks) {
+        match scan_once(inner, &before) {
             Ok(index) => {
                 let after = fingerprint_file_set(dir, hooks)?;
                 if before == after {
                     return Ok(ScanOutcome::Ready(index));
                 }
-                last_fingerprint = after;
+                // 读后的新指纹还没有经过扫描，不能把它缓存为已失败。
                 last_error = Some("history changed while scanning".to_string());
             }
             Err(error) => {
@@ -932,41 +923,77 @@ fn scan_stable(dir: &Path, offset: UtcOffset, hooks: &Hooks) -> Result<ScanOutco
     })
 }
 
-fn scan_once(
-    dir: &Path,
-    offset: UtcOffset,
-    before: &FileSetFingerprint,
-    hooks: &Hooks,
-) -> Result<Index> {
+fn scan_once(inner: &ServiceInner, before: &FileSetFingerprint) -> Result<Index> {
+    let offset = inner.local_offset;
+    let local_only = inner.dirty.is_empty() && *before == inner.observed;
+    let previous = match &inner.state {
+        IndexState::Ready(index)
+        | IndexState::Stale {
+            last_valid: index, ..
+        } if index.offset == offset
+            && !matches!(inner.dirty, DirtySet::All)
+            && (local_only || cfg!(feature = "history-incremental")) =>
+        {
+            Some(index)
+        }
+        _ => None,
+    };
     let mut index = Index {
         offset,
         total: AggregateStats::default(),
         hourly: BTreeMap::new(),
+        shards: BTreeMap::new(),
         fingerprints: before.clone(),
     };
     for entry in &before.0 {
-        let path = dir.join(&entry.name);
-        let mut previous_key = None;
-        super::jsonl::visit(&path, |record, line_no| {
-            validate_record(&record, &path, line_no)?;
-            let key = (record.started_at, record.id.clone());
-            if previous_key
-                .as_ref()
-                .is_some_and(|previous| previous > &key)
-            {
-                bail!(
-                    "history records are not monotonic by (started_at,id) at {}:{}",
-                    path.display(),
-                    line_no
-                );
+        let path = inner.dir.join(&entry.name);
+        let shard = match previous.and_then(|index| index.shards.get(entry)) {
+            Some(cached) => Arc::clone(cached),
+            None => {
+                let mut hourly = HourlyStats::new();
+                scan_shard(&path, offset, &inner.hooks, &mut hourly)?;
+                Arc::new(hourly)
             }
-            previous_key = Some(key);
-            add_record_to_index(&mut index, &record);
-            Ok(())
-        })?;
-        hooks.after_read_file();
+        };
+        // 文件月份和本地统计月份可能不同，多个分片也可能贡献同一小时。
+        for (&hour, &stats) in shard.iter() {
+            index.hourly.entry(hour).or_default().add_stats(stats);
+        }
+        index.shards.insert(entry.clone(), shard);
+    }
+    for &stats in index.hourly.values() {
+        index.total.add_stats(stats);
     }
     Ok(index)
+}
+
+fn scan_shard(
+    path: &Path,
+    offset: UtcOffset,
+    hooks: &Hooks,
+    hourly: &mut HourlyStats,
+) -> Result<()> {
+    let mut previous_key = None;
+    super::jsonl::visit(path, |record, line_no| {
+        validate_record(&record, path, line_no)?;
+        let key = (record.started_at, record.id.clone());
+        if previous_key
+            .as_ref()
+            .is_some_and(|previous| previous > &key)
+        {
+            bail!(
+                "history records are not monotonic by (started_at,id) at {}:{}",
+                path.display(),
+                line_no
+            );
+        }
+        previous_key = Some(key);
+        let hour = local_hour(record.started_at, offset);
+        hourly.entry(hour).or_default().add_record(&record);
+        Ok(())
+    })?;
+    hooks.after_read_file();
+    Ok(())
 }
 
 #[derive(Default)]
@@ -1070,12 +1097,6 @@ fn validate_record(record: &HistoryRecord, path: &Path, line_no: usize) -> Resul
         );
     }
     Ok(())
-}
-
-fn add_record_to_index(index: &mut Index, record: &HistoryRecord) {
-    index.total.add_record(record);
-    let hour = local_hour(record.started_at, index.offset);
-    index.hourly.entry(hour).or_default().add_record(record);
 }
 
 fn stats_snapshot(
@@ -1240,6 +1261,7 @@ fn empty_points(query: AnalyticsQuery) -> Result<Vec<AnalyticsPoint>> {
         offset: UtcOffset::UTC,
         total: AggregateStats::default(),
         hourly: BTreeMap::new(),
+        shards: BTreeMap::new(),
         fingerprints: FileSetFingerprint(Vec::new()),
     };
     analytics_points(&empty, query, UtcOffset::UTC)
@@ -1455,6 +1477,11 @@ pub(crate) mod tests_support {
     impl TestHooks {
         pub fn with_before_list(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
             self.hooks.before_list = Some(Arc::new(hook));
+            self
+        }
+
+        pub fn with_after_append(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+            self.hooks.after_append = Some(Arc::new(hook));
             self
         }
 
@@ -1685,6 +1712,167 @@ mod tests {
             2
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reconcile_reuses_only_verified_shards_and_merges_overlapping_hours() {
+        let dir = temp_dir("shard-reuse");
+        let at = datetime!(2026-06-30 23:30 UTC);
+        let june = dir.join("2026-06.jsonl");
+        let july = dir.join("2026-07.jsonl");
+        write_raw_record(&june, record("a", at, "one"));
+        write_raw_record(&july, record("b", at, "two"));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let hooks = TestHooks::default().with_after_read_file({
+            let reads = Arc::clone(&reads);
+            move || {
+                reads.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let service = HistoryService::with_test_hooks(dir.clone(), offset!(+8), hooks);
+        assert_eq!(service.stats().total.records, 2);
+        assert_eq!(reads.swap(0, Ordering::Relaxed), 2);
+
+        // 漏掉 watcher 事件也要检查每个文件的指纹。
+        write_raw_record(&june, record("c", at, "three"));
+        let query = AnalyticsQuery::new(AnalyticsPeriod::Day, "2026-07-01");
+        assert_eq!(
+            service.analytics(query.clone()).unwrap().points[7]
+                .stats
+                .records,
+            3
+        );
+        let incremental = cfg!(feature = "history-incremental");
+        assert_eq!(
+            reads.swap(0, Ordering::Relaxed),
+            if incremental { 1 } else { 2 }
+        );
+
+        fs::remove_file(&june).unwrap();
+        assert_eq!(service.stats().total.records, 1);
+        assert_eq!(
+            reads.swap(0, Ordering::Relaxed),
+            if incremental { 0 } else { 1 }
+        );
+        service.mark_history_watcher_error();
+        assert_eq!(service.stats().total.records, 1);
+        assert_eq!(reads.swap(0, Ordering::Relaxed), 1);
+
+        // 未通过稳定性检查的候选结果不能覆盖最后一份可用统计。
+        fs::write(&june, "bad\n").unwrap();
+        assert_eq!(service.stats().status, HistoryStatsStatus::Stale);
+        fs::write(&june, "").unwrap();
+        write_raw_record(&june, record("d", at, "four"));
+        assert_eq!(service.stats().total.records, 2);
+        assert_eq!(service.analytics(query).unwrap().points[7].stats.records, 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stats_revalidate_equal_length_edits_during_append_with_or_without_watcher() {
+        let at = datetime!(2026-06-10 12:00 UTC);
+        for notify in [false, true] {
+            for edited_at in [at, datetime!(2026-05-10 12:00 UTC)] {
+                let dir = temp_dir("stats-append-race");
+                write_line(&dir, record("a", edited_at, "Rust"));
+                let edited = path_for_month_in_dir(&dir, edited_at);
+                let before = fs::read(&edited).unwrap();
+                let mut replacement = serde_json::to_vec(&record("a", edited_at, "A BC")).unwrap();
+                replacement.push(b'\n');
+                assert_eq!(before.len(), replacement.len());
+                let shard = edited.clone();
+                let hooks = TestHooks::default().with_after_append(move || {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&shard)
+                        .unwrap()
+                        .write_all(&replacement)
+                        .unwrap();
+                });
+                let service = HistoryService::with_test_hooks(dir.clone(), offset!(+0), hooks);
+                assert_eq!(service.stats().total.words, 1);
+                service.append(record("b", at, "next")).unwrap();
+                assert!(fs::read_to_string(&edited).unwrap().contains("A BC"));
+                if notify {
+                    service.mark_history_paths_changed(&[edited]);
+                }
+                let fresh =
+                    HistoryService::with_test_hooks(dir.clone(), offset!(+0), TestHooks::default());
+                assert_eq!(fresh.stats().total.words, 3);
+                assert_eq!(service.stats(), fresh.stats());
+                let query = AnalyticsQuery::new(AnalyticsPeriod::Year, "2026");
+                assert_eq!(
+                    service.analytics(query.clone()).unwrap(),
+                    fresh.analytics(query).unwrap()
+                );
+                fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn stable_source_recovers_after_two_unstable_reads() {
+        let dir = temp_dir("stats-settled");
+        let at = datetime!(2026-06-10 12:00 UTC);
+        write_line(&dir, record("a", at, "one"));
+        let hooks = TestHooks::default().with_after_read_file({
+            let dir = dir.clone();
+            let next = AtomicUsize::new(0);
+            move || {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i < 2 {
+                    write_line(&dir, record(&format!("b{i}"), at, "two"));
+                }
+            }
+        });
+        let service = HistoryService::with_test_hooks(dir.clone(), offset!(+0), hooks);
+        assert_eq!(service.stats().status, HistoryStatsStatus::Unavailable);
+        let retry = service.stats();
+        assert_eq!(retry.status, HistoryStatsStatus::Ready);
+        assert_eq!(retry.total.records, 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn consecutive_appends_only_revalidate_the_changed_month_at_next_stats() {
+        let dir = temp_dir("append-verified-shards");
+        let june = datetime!(2026-06-10 12:00 UTC);
+        write_line(&dir, record("a", datetime!(2026-05-10 12:00 UTC), "one"));
+        write_line(&dir, record("b", june, "two"));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let hooks = TestHooks::default().with_after_read_file({
+            let reads = reads.clone();
+            move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let service = HistoryService::with_test_hooks(dir.clone(), offset!(+0), hooks);
+        assert_eq!(service.stats().total.records, 2);
+        assert_eq!(reads.swap(0, Ordering::SeqCst), 2);
+        service.append(record("c", june, "three")).unwrap();
+        service.append(record("d", june, "four")).unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(service.stats().total.records, 4);
+        assert_eq!(service.stats().total.records, 4);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_append_survives_reconcile_of_another_shard() {
+        let dir = temp_dir("append-then-reconcile");
+        let june = datetime!(2026-06-10 00:00 UTC);
+        write_line(&dir, record("a", june, "one"));
+        let service =
+            HistoryService::with_test_hooks(dir.clone(), offset!(+0), TestHooks::default());
+        assert_eq!(service.stats().total.records, 1);
+        service.append(record("b", june, "two")).unwrap();
+        write_line(&dir, record("c", datetime!(2026-07-10 00:00 UTC), "three"));
+        let rebuilt =
+            HistoryService::with_test_hooks(dir.clone(), offset!(+0), TestHooks::default());
+        assert_eq!(service.stats(), rebuilt.stats());
+        assert_eq!(service.stats().total.records, 3);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2255,6 +2443,39 @@ mod tests {
 
         assert!(error.to_string().contains("symlink"), "{error:#}");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn search_also_rejects_an_unstable_second_read() {
+        let dir = temp_dir("unstable-search");
+        let at = datetime!(2026-06-12 00:00 UTC);
+        write_line(&dir, record("a", at, "needle"));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let hooks = TestHooks::default()
+            .with_before_scan_attempt({
+                let attempts = Arc::clone(&attempts);
+                move || {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .with_after_read_file({
+                let dir = dir.clone();
+                let next = AtomicUsize::new(0);
+                move || {
+                    let n = next.fetch_add(1, Ordering::SeqCst);
+                    write_line(&dir, record(&format!("z{n:04}"), at, "needle"));
+                }
+            });
+        let service = HistoryService::with_test_hooks(dir.clone(), offset!(+0), hooks);
+        let error = service
+            .page(HistoryQuery {
+                query: Some("needle".into()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("unstable"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

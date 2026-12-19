@@ -64,19 +64,21 @@ src/
 
 `history` owns persisted records、bounded pagination、summary stats、year/month/day analytics、record/audio deletion、retained-audio association。JSONL 仍是唯一持久化数据；内存索引只是从 JSONL 派生的可重建缓存，不落盘。
 
-Daemon startup 只创建 `HistoryService` 和轻量目录 watcher，然后继续 bind IPC / register hotkeys；这个路径不 list/open/scan history shards。TUI startup 也只 `subscribe`，第一次进入 History 页才发送当前页、stats 和 visible analytics 请求。第一个 history 请求在 `spawn_blocking` 中初始化索引；并发 history 请求通过同一个 operations mutex 串行，复用初始化结果。
+daemon 启动只创建 `HistoryService` 和目录 watcher，随后绑定 IPC 并注册热键。此时不列举、打开或扫描 history 分片。TUI 启动只发送 `subscribe`，第一次进入 History 页才请求当前页、统计和可见图表。首个 stats 或 analytics 请求在 `spawn_blocking` 中初始化索引。初始化和更新索引时持有同一把操作锁。单独的分页、续写查询和追加不会触发首次建索引。
 
 Watcher 只负责创建 history 目录、监听目录并 mark dirty；callback 不 parse JSONL。实际 reconcile 在 request time 执行：读取前取 metadata fingerprint，bounded scan/read，读取后复查 file set fingerprint，一致才接受；不一致 retry once。fingerprint 是跨平台 metadata identity/change marker（macOS/Linux 用 dev/ino/ctime/mtime/len；其他平台可降级），正常路径不做 content hash。
 
-`HistoryService` 的 append/page/stats/analytics/delete 共用一个 operations mutex。page 持锁完成 reconcile + bounded read，并复查 file set fingerprint；事件在释放 mutex 后 publish，避免 subscriber re-enter deadlock。
+`HistoryService` 的 append/page/stats/analytics/delete 共用一把操作锁。默认分页持锁核对索引、读取记录并复查文件集指纹。服务释放锁后再发布事件，避免订阅方重入时死锁。
 
 External edits 语义是 eventually consistent：watcher 事件或下一次 request-time fingerprint 会修复 missed event；和任意 concurrent external writer 不承诺 linearizable。批量编辑 history JSONL 时建议先停 daemon。
+
+统计索引只接收稳定扫描过的分片。追加成功后，服务仅记录目标文件的指纹以识别自身写入的重复通知，不更新已校验统计的指纹。连续追加和普通分页无需为这次写入重建统计。下次请求统计或图表时复用未变化的分片，只重读写过的月份。不同分片可能包含同一个本地小时，合并时按小时累加。若两次扫描期间文件都发生了变化，下一次请求仍会重试新指纹。
 
 可选的 Cargo feature 默认关闭，去掉对应 feature 重新构建即可回退，无需迁移 history。
 
 - `history-stream` 让统计和清理预览逐行读取 JSONL。读取缓冲随最长行增长，统计桶和预览结果另计。删除重写仍严格校验每行，不能跳过损坏的尾行。
 - `history-reverse` 把分页和搜索的倒读块从 1 KiB 增至 16 KiB。两种模式都按字节查找换行符，跨块长行以倍增方式拼接，整行读完才校验 UTF-8。每个活跃的分片游标复用自己的缓冲区，归并时读完分片就释放文件和缓冲区。
-
+- `history-incremental` 将分片复用范围扩展到外部编辑。时区偏移变化或 watcher 报错后下一次重建强制全扫。统计缓存只含指纹和小时统计，不保存原文。
 **跨平台**：AppKit/core-graphics/objc2 依赖只挂 macOS target。真做 Linux/Windows 时补各平台 sibling（`_darwin.rs` / `overlay/<platform>/`），在此之前不提前扩大 trait 面。
 
 ## 4. 技术选型

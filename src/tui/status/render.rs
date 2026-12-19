@@ -8,7 +8,7 @@ use crate::config::theme::TuiTheme;
 use crate::ipc::protocol::WireState;
 use crate::state::SessionPhase;
 use crate::tui::status::StatusPage;
-use crate::tui::ui;
+use crate::tui::ui::{self, label_span, value_span};
 
 pub(super) fn render_status(frame: &mut Frame, page: &StatusPage, area: Rect, theme: &TuiTheme) {
     let chunks = Layout::default()
@@ -113,7 +113,7 @@ pub(super) fn status_header_lines(
             label_span("id ", theme),
             value_span(recording_id_label(page), ui::info(theme)),
             label_span(" duration ", theme),
-            value_span(format_duration(elapsed_ms), ui::warning(theme)),
+            value_span(ui::format_duration(elapsed_ms), ui::warning(theme)),
             label_span(" words ", theme),
             value_span(page.words.to_string(), ui::success(theme)),
         ]),
@@ -305,30 +305,11 @@ fn char_display_width(ch: char) -> usize {
     }
 }
 
-fn label_span(text: impl Into<String>, theme: &TuiTheme) -> Span<'static> {
-    Span::styled(text.into(), Style::default().fg(ui::muted(theme)))
-}
-
-fn value_span(text: impl Into<String>, color: Color) -> Span<'static> {
-    Span::styled(text.into(), Style::default().fg(color))
-}
-
 fn state_label(state: WireState) -> String {
     match state {
         WireState::Idle => crate::t!("tui.state_idle"),
         WireState::Recording => crate::t!("tui.state_recording"),
         WireState::Stopping => crate::t!("tui.state_stopping"),
         WireState::Error => crate::t!("tui.state_error"),
-    }
-}
-
-fn format_duration(ms: u64) -> String {
-    let seconds = ms / 1000;
-    let minutes = seconds / 60;
-    let hours = minutes / 60;
-    if hours > 0 {
-        format!("{hours}:{:02}:{:02}", minutes % 60, seconds % 60)
-    } else {
-        format!("{:02}:{:02}", minutes, seconds % 60)
     }
 }

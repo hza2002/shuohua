@@ -15,7 +15,7 @@ use crate::tui::history::{
     AnalyticsMetric, CleanupMode, CleanupSelect, Confirm, HistoryDetail, HistoryPage, HistoryView,
     ListHit, WindowChoice,
 };
-use crate::tui::ui;
+use crate::tui::ui::{self, kv_line};
 
 pub(super) fn render_history(frame: &mut Frame, page: &HistoryPage, area: Rect, theme: &TuiTheme) {
     let chunks = Layout::default()
@@ -1265,25 +1265,6 @@ fn confirm_text(confirm: &Confirm) -> String {
             crate::t!("tui.confirm.delete_history_detail", id = record_id)
         }
     }
-}
-
-fn kv_line(
-    theme: &TuiTheme,
-    label: impl Into<String>,
-    value: impl Into<String>,
-    color: Color,
-) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            format!("{}: ", label.into()),
-            Style::default().fg(ui::muted(theme)),
-        ),
-        value_span(value.into(), color),
-    ])
-}
-
-fn value_span(text: impl Into<String>, color: Color) -> Span<'static> {
-    Span::styled(text.into(), Style::default().fg(color))
 }
 
 fn text_lines(text: String) -> Vec<Line<'static>> {

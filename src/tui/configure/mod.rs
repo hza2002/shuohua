@@ -77,8 +77,7 @@ impl ConfigureModule {
     fn prev(self) -> Self {
         match self {
             Self::Overview => Self::PostProcessor,
-            Self::Main => Self::Overview,
-            Self::Profile => Self::Overview,
+            Self::Main | Self::Profile => Self::Overview,
             Self::AsrProvider => Self::Profile,
             Self::PostProcessor => Self::AsrProvider,
         }
@@ -95,8 +94,7 @@ impl ConfigureModule {
 
     fn title(self) -> String {
         match self {
-            Self::Overview => crate::t!("tui.configure.main"),
-            Self::Main => crate::t!("tui.configure.main"),
+            Self::Overview | Self::Main => crate::t!("tui.configure.main"),
             Self::Profile => crate::t!("tui.configure.profile"),
             Self::AsrProvider => crate::t!("tui.configure.asr"),
             Self::PostProcessor => crate::t!("tui.configure.post"),
@@ -135,6 +133,41 @@ const LLM_DRAFT_KEYS: [&str; 8] = [
 ];
 
 const PROFILE_DRAFT_KEYS: [&str; 3] = ["file_id", "name", "asr_instance"];
+
+// 草稿按真实值与默认值比较。secret 只在显示时掩码。
+fn draft_row(
+    key: &str,
+    value: String,
+    default: Option<&String>,
+    control: ControlKind,
+    form: &str,
+    description: &'static str,
+) -> SettingsRow {
+    let origin = if default == Some(&value) {
+        FieldOrigin::Default
+    } else {
+        FieldOrigin::Set
+    };
+    let secret = key == "api_key";
+    SettingsRow {
+        group: String::new(),
+        field_path: key.to_string(),
+        display_key: crate::t!(&format!("tui.configure.{form}.field_{key}")),
+        value: if secret && !value.is_empty() {
+            crate::config::spec::SECRET_MASK.into()
+        } else {
+            value
+        },
+        default_value: default.cloned().unwrap_or_default(),
+        origin,
+        control,
+        editable: true,
+        secret,
+        can_unset: true,
+        source: DRAFT_SOURCE.to_string(),
+        description_key: Some(description),
+    }
+}
 
 /// 可选的 provider 预设（= registry 里的 llm 模板 stem，如 openai/anthropic/deepseek）。
 /// 新增一家 provider 只需在 registry 加模板，这里自动多一个选项。
@@ -299,21 +332,6 @@ impl LlmDraftForm {
         }
     }
 
-    /// 本地化字段标签，复用现有 `llm_create.field_*` 文案。
-    fn label_for(key: &str) -> String {
-        let label_key = match key {
-            "preset" => "tui.configure.llm_create.field_preset",
-            "file_id" => "tui.configure.llm_create.field_file_id",
-            "name" => "tui.configure.llm_create.field_name",
-            "base_url" => "tui.configure.llm_create.field_base_url",
-            "api_key" => "tui.configure.llm_create.field_api_key",
-            "model" => "tui.configure.llm_create.field_model",
-            "system_prompt" => "tui.configure.llm_create.field_system_prompt",
-            _ => "tui.configure.llm_create.field_prompt",
-        };
-        crate::i18n::tr(label_key, &[])
-    }
-
     /// 字段说明的 i18n key（显示在 detail 面板/行尾）。
     fn desc_key_for(key: &str) -> &'static str {
         match key {
@@ -328,40 +346,18 @@ impl LlmDraftForm {
         }
     }
 
-    /// 渲染用行表。复用 `SettingsRow`：source 用哨兵值 `DRAFT_SOURCE`，group 空。
-    /// origin 按「当前值 != 默认基线」判断，改回原样不算「已改」。
     pub fn rows(&self) -> Vec<SettingsRow> {
         LLM_DRAFT_KEYS
-            .iter()
+            .into_iter()
             .map(|key| {
-                let value = self.get(key);
-                let changed = self.defaults.get(*key) != Some(&value);
-                let secret = *key == "api_key";
-                // secret 值不明文显示：非空时用掩码。着色仍按真实值判断。
-                let display = if secret && !value.is_empty() {
-                    crate::config::spec::SECRET_MASK.to_string()
-                } else {
-                    value
-                };
-                SettingsRow {
-                    group: String::new(),
-                    field_path: (*key).to_string(),
-                    display_key: Self::label_for(key),
-                    value: display,
-                    default_value: self.defaults.get(*key).cloned().unwrap_or_default(),
-                    origin: if changed {
-                        FieldOrigin::Set
-                    } else {
-                        FieldOrigin::Default
-                    },
-                    control: self.control_for(key),
-                    editable: true,
-                    secret,
-                    // draft 行不走 D 重置（草稿有独立按键处理），值无所谓。
-                    can_unset: true,
-                    source: DRAFT_SOURCE.to_string(),
-                    description_key: Some(Self::desc_key_for(key)),
-                }
+                draft_row(
+                    key,
+                    self.get(key),
+                    self.defaults.get(key),
+                    self.control_for(key),
+                    "llm_create",
+                    Self::desc_key_for(key),
+                )
             })
             .collect()
     }
@@ -477,16 +473,7 @@ impl AsrDraftDoc {
         let field = spec
             .field_for_path(key)
             .ok_or_else(|| format!("unknown field {key:?}"))?;
-        // 与 File 编辑器一致：aliyun language_hints 单选映射为数组（auto=空数组）。
-        let input = if key == "language_hints" {
-            if buffer == "auto" {
-                TypedInput::StrArray(Vec::new())
-            } else {
-                TypedInput::StrArray(vec![buffer.to_string()])
-            }
-        } else {
-            coerce_input(field.kind(), buffer)?
-        };
+        let input = coerce_input(field.kind(), buffer, key == "language_hints")?;
         let mut doc: toml_edit::DocumentMut =
             self.body.parse().map_err(|e| format!("draft parse: {e}"))?;
         field_write::apply_field(&mut doc, key, input, &spec)
@@ -535,20 +522,7 @@ impl AsrDraftDoc {
             if view.field_path == "type" {
                 continue; // 上面已用可切换的 type 行表达
             }
-            rows.push(SettingsRow {
-                group: String::new(),
-                display_key: view.field_path.clone(),
-                field_path: view.field_path,
-                value: view.effective,
-                default_value: view.default_value,
-                origin: view.origin,
-                control: view.control,
-                editable: view.editable,
-                secret: view.secret,
-                can_unset: view.can_unset,
-                source: DRAFT_SOURCE.to_string(),
-                description_key: view.description_key,
-            });
+            rows.push(settings::row_from_view("", DRAFT_SOURCE, view));
         }
         rows
     }
@@ -681,31 +655,20 @@ impl ProfileDraftForm {
 
     fn rows_with_asr_instances(&self, asr_instances: Vec<String>) -> Vec<SettingsRow> {
         PROFILE_DRAFT_KEYS
-            .iter()
+            .into_iter()
             .map(|key| {
-                let value = self.get(key);
-                let changed = self.defaults.get(*key) != Some(&value);
-                SettingsRow {
-                    group: String::new(),
-                    field_path: (*key).to_string(),
-                    display_key: Self::label_for(key),
-                    value,
-                    default_value: self.defaults.get(*key).cloned().unwrap_or_default(),
-                    origin: if changed {
-                        FieldOrigin::Set
-                    } else {
-                        FieldOrigin::Default
-                    },
-                    control: match *key {
-                        "asr_instance" => ControlKind::Select(asr_instances.clone()),
-                        _ => ControlKind::Text,
-                    },
-                    editable: true,
-                    secret: false,
-                    can_unset: true,
-                    source: DRAFT_SOURCE.to_string(),
-                    description_key: Some(Self::desc_key_for(key)),
-                }
+                let control = match key {
+                    "asr_instance" => ControlKind::Select(asr_instances.clone()),
+                    _ => ControlKind::Text,
+                };
+                draft_row(
+                    key,
+                    self.get(key),
+                    self.defaults.get(key),
+                    control,
+                    "profile_create",
+                    Self::desc_key_for(key),
+                )
             })
             .collect()
     }
@@ -727,16 +690,6 @@ impl ProfileDraftForm {
             &self.name,
             &self.asr_instance,
         )
-    }
-
-    fn label_for(key: &str) -> String {
-        let label_key = match key {
-            "file_id" => "tui.configure.profile_create.field_file_id",
-            "name" => "tui.configure.profile_create.field_name",
-            "asr_instance" => "tui.configure.profile_create.field_asr_instance",
-            _ => "tui.configure.profile_create.field_file_id",
-        };
-        crate::i18n::tr(label_key, &[])
     }
 
     fn desc_key_for(key: &str) -> &'static str {
@@ -979,29 +932,24 @@ impl ConfigurePage {
         }
     }
 
-    pub fn start_llm_create(&mut self) -> String {
+    fn start_draft(&mut self, module: ConfigureModule, draft: Draft) {
         self.edit_error = None;
-        self.module = ConfigureModule::PostProcessor;
-        // draft 是内容区里「+ 新建」这个来源 tab 的展开，焦点归内容区。
+        self.module = module;
         self.focus = ConfigureFocus::Fields;
         let sources_len = self.sources_for_current_module().len();
-        // 记住进入前选中的来源，Esc 取消时还原（不因新建而改变来源选择）；
-        // 若本就停在「+新建」槽位，退到最后一个真实来源。
+        // Esc 回到进入前的来源；若已在「+ 新建」，则回到最后一个真实来源。
         self.draft_prev_source = self.selected_source_idx.min(sources_len.saturating_sub(1));
-        // 让来源 tab 栏高亮末尾的「+ 新建 LLM」槽位。
         self.selected_source_idx = sources_len;
-        self.draft = Some(Draft::Llm(Box::default()));
+        self.draft = Some(draft);
+    }
+
+    pub fn start_llm_create(&mut self) -> String {
+        self.start_draft(ConfigureModule::PostProcessor, Draft::Llm(Box::default()));
         crate::t!("tui.configure.llm_create.started")
     }
 
     pub fn start_asr_create(&mut self) -> String {
-        self.edit_error = None;
-        self.module = ConfigureModule::AsrProvider;
-        self.focus = ConfigureFocus::Fields;
-        let sources_len = self.sources_for_current_module().len();
-        self.draft_prev_source = self.selected_source_idx.min(sources_len.saturating_sub(1));
-        self.selected_source_idx = sources_len;
-        self.draft = Some(Draft::Asr(Box::default()));
+        self.start_draft(ConfigureModule::AsrProvider, Draft::Asr(Box::default()));
         crate::t!("tui.configure.asr_create.started")
     }
 
@@ -1092,21 +1040,30 @@ impl ConfigurePage {
         let Some(row) = rows.get(selected) else {
             return;
         };
-        let key = row.field_path.clone();
-        let control = row.control.clone();
-        let original = row.value.clone();
+        self.open_editor(
+            EditTarget::Draft(row.field_path.clone()),
+            row.field_path.clone(),
+            row.control.clone(),
+            row.secret,
+            row.value.clone(),
+        );
+    }
+
+    fn open_editor(
+        &mut self,
+        target: EditTarget,
+        field_path: String,
+        control: ControlKind,
+        secret: bool,
+        original: String,
+    ) {
         self.edit_error = None;
-        if let Some(kind) = ModalEditor::kind_for(&control, row.secret) {
-            self.modal = Some(ModalEditor::new(
-                key.clone(),
-                EditTarget::Draft(key),
-                kind,
-                original,
-            ));
+        if let Some(kind) = ModalEditor::kind_for(&control, secret) {
+            self.modal = Some(ModalEditor::new(field_path, target, kind, original));
         } else {
             self.editing = Some(EditState {
-                field_path: key.clone(),
-                target: EditTarget::Draft(key),
+                field_path,
+                target,
                 control,
                 cursor: original.len(),
                 buffer: original.clone(),
@@ -1262,12 +1219,7 @@ impl ConfigurePage {
             self.draft = None;
             return crate::t!("tui.configure.profile_create.no_asr");
         }
-        self.module = ConfigureModule::Profile;
-        self.focus = ConfigureFocus::Fields;
-        let sources_len = self.sources_for_current_module().len();
-        self.draft_prev_source = self.selected_source_idx.min(sources_len.saturating_sub(1));
-        self.selected_source_idx = sources_len;
-        self.draft = Some(Draft::Profile(Box::new(form)));
+        self.start_draft(ConfigureModule::Profile, Draft::Profile(Box::new(form)));
         crate::t!("tui.configure.profile_create.started")
     }
 
@@ -1357,8 +1309,9 @@ impl ConfigurePage {
 
     pub fn selected_config_source(&self) -> Option<PathBuf> {
         match self.module {
-            ConfigureModule::Overview => Some(crate::config::default_path()),
-            ConfigureModule::Main => Some(crate::config::default_path()),
+            ConfigureModule::Overview | ConfigureModule::Main => {
+                Some(crate::config::default_path())
+            }
             ConfigureModule::Profile
             | ConfigureModule::PostProcessor
             | ConfigureModule::AsrProvider => self
@@ -1374,24 +1327,21 @@ impl ConfigurePage {
             .map(|path| path.to_path_buf())
     }
 
-    fn current_len(&self) -> usize {
+    fn visible_rows(&self) -> impl Iterator<Item = &SettingsRow> {
         let label = self.module.inventory_module().label();
-        match self.module {
-            ConfigureModule::Main | ConfigureModule::Overview => {
-                self.rows.iter().filter(|r| r.group == label).count()
-            }
-            _ => {
-                let source = self.selected_config_source();
-                match source {
-                    Some(path) => self
-                        .rows
-                        .iter()
-                        .filter(|r| r.group == label && std::path::Path::new(&r.source) == path)
-                        .count(),
-                    None => 0,
-                }
-            }
-        }
+        let per_file = !matches!(
+            self.module,
+            ConfigureModule::Main | ConfigureModule::Overview
+        );
+        let source = self.selected_config_source();
+        self.rows.iter().filter(move |row| {
+            row.group == label
+                && (!per_file || Some(std::path::Path::new(&row.source)) == source.as_deref())
+        })
+    }
+
+    fn current_len(&self) -> usize {
+        self.visible_rows().count()
     }
 
     fn clamp_selected(&mut self) {
@@ -1545,6 +1495,7 @@ impl ConfigurePage {
 // ---- edit state machine ----
 
 impl ConfigurePage {
+    #[cfg(test)]
     pub fn begin_edit_for(
         &mut self,
         field_path: &str,
@@ -1552,15 +1503,13 @@ impl ConfigurePage {
         control: ControlKind,
         original: &str,
     ) {
-        self.edit_error = None;
-        self.editing = Some(EditState {
-            field_path: field_path.to_string(),
-            target: EditTarget::File(source),
+        self.open_editor(
+            EditTarget::File(source),
+            field_path.to_string(),
             control,
-            cursor: original.len(),
-            buffer: original.to_string(),
-            original: original.to_string(),
-        });
+            false,
+            original.to_string(),
+        );
     }
 
     pub fn cancel_edit(&mut self) {
@@ -1594,58 +1543,27 @@ impl ConfigurePage {
     /// 光标前一个字符删除（UTF-8 安全，与 `ModalEditor::backspace` 一致）。
     pub fn backspace(&mut self) {
         if let Some(edit) = &mut self.editing {
-            if edit.cursor == 0 {
-                return;
-            }
-            let prev = edit.buffer[..edit.cursor]
-                .char_indices()
-                .last()
-                .map(|(idx, _)| idx)
-                .unwrap_or(0);
-            edit.buffer.replace_range(prev..edit.cursor, "");
-            edit.cursor = prev;
+            modal::backspace(&mut edit.buffer, &mut edit.cursor);
         }
     }
 
-    /// 光标处向后删除一个字符（Delete 键）。
     pub fn delete_forward(&mut self) {
         if let Some(edit) = &mut self.editing {
-            if edit.cursor >= edit.buffer.len() {
-                return;
+            if edit.cursor < edit.buffer.len() {
+                edit.buffer.remove(edit.cursor);
             }
-            let next = edit.cursor
-                + edit.buffer[edit.cursor..]
-                    .chars()
-                    .next()
-                    .map(char::len_utf8)
-                    .unwrap_or(0);
-            edit.buffer.replace_range(edit.cursor..next, "");
         }
     }
 
     pub fn move_cursor_left(&mut self) {
         if let Some(edit) = &mut self.editing {
-            if edit.cursor == 0 {
-                return;
-            }
-            edit.cursor = edit.buffer[..edit.cursor]
-                .char_indices()
-                .last()
-                .map(|(idx, _)| idx)
-                .unwrap_or(0);
+            edit.cursor = modal::previous_char(&edit.buffer, edit.cursor);
         }
     }
 
     pub fn move_cursor_right(&mut self) {
         if let Some(edit) = &mut self.editing {
-            if edit.cursor >= edit.buffer.len() {
-                return;
-            }
-            edit.cursor += edit.buffer[edit.cursor..]
-                .chars()
-                .next()
-                .map(char::len_utf8)
-                .unwrap_or(0);
+            edit.cursor = modal::next_char(&edit.buffer, edit.cursor);
         }
     }
 
@@ -1694,7 +1612,12 @@ impl ConfigurePage {
     /// Commit an edit to the Profile composer's selected row. The composer
     /// validates against the resolved provider/component schema and writes only
     /// the profile file; a failure surfaces via the shared inline error popup.
-    fn commit_composer_edit(&mut self, edit: &EditState, input: TypedInput) -> EditOutcome {
+    fn commit_composer_edit(
+        &mut self,
+        field_path: &str,
+        buffer: &str,
+        input: TypedInput,
+    ) -> EditOutcome {
         let Some(composer) = self.composer.as_mut() else {
             self.editing = None;
             return EditOutcome::default();
@@ -1709,7 +1632,11 @@ impl ConfigurePage {
                 }
             }
             Err(e) => {
-                self.set_edit_error(edit, format!("{e:#}"));
+                self.edit_error = Some(EditError {
+                    field_path: field_path.into(),
+                    value: buffer.into(),
+                    message: format!("{e:#}"),
+                });
                 EditOutcome::default()
             }
         }
@@ -1726,19 +1653,8 @@ impl ConfigurePage {
             .rows()
             .get(composer.selected)
             .map(|r| r.kind.clone());
-        let is_member = matches!(kind, Some(ComposerRowKind::ChainMember { .. }));
-        // `D` resets an override/scalar to inherited; not meaningful on section
-        // headers or chain members (they fall through to generic nav).
-        let resettable = matches!(
-            kind,
-            Some(
-                ComposerRowKind::AsrOverride { .. }
-                    | ComposerRowKind::LlmOverride { .. }
-                    | ComposerRowKind::Name
-                    | ComposerRowKind::AsrInstance
-                    | ComposerRowKind::Hotwords
-            )
-        );
+        let is_member = kind.as_ref().is_some_and(composer_row_is_chain_member);
+        let resettable = kind.as_ref().is_some_and(composer_row_can_reset);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Char('j') | KeyCode::Down if !shift => {
@@ -1834,28 +1750,14 @@ impl ConfigurePage {
         let Some(row) = composer.rows().get(composer.selected) else {
             return;
         };
-        let field_path = row.row.field_path.clone();
-        let control = row.row.control.clone();
-        let secret = row.row.secret;
-        let original = row.row.value.clone();
-        self.edit_error = None;
-        if let Some(kind) = ModalEditor::kind_for(&control, secret) {
-            self.modal = Some(ModalEditor::new(
-                field_path,
-                EditTarget::Composer,
-                kind,
-                original,
-            ));
-        } else {
-            self.editing = Some(EditState {
-                field_path,
-                target: EditTarget::Composer,
-                control,
-                cursor: original.len(),
-                buffer: original.clone(),
-                original,
-            });
-        }
+        let row = &row.row;
+        self.open_editor(
+            EditTarget::Composer,
+            row.field_path.clone(),
+            row.control.clone(),
+            row.secret,
+            row.value.clone(),
+        );
     }
 
     fn open_member_picker(&mut self) {
@@ -1905,8 +1807,11 @@ impl ConfigurePage {
             return EditOutcome::default();
         };
         if edit.target.is_composer() {
-            return self
-                .commit_composer_edit(&edit, typed_input_for_control(&edit.control, &edit.buffer));
+            return self.commit_composer_edit(
+                &edit.field_path,
+                &edit.buffer,
+                typed_input_for_control(&edit.control, &edit.buffer),
+            );
         }
         if let Some(key) = edit.target.draft_key() {
             // ASR draft 编辑内存文档，校验错误（越界等）走同一套内联错误弹窗。
@@ -1952,15 +1857,11 @@ impl ConfigurePage {
         let Some(field) = spec.field_for_path(&edit.field_path) else {
             return EditOutcome::default();
         };
-        let input = if rel.starts_with("asr/") && edit.field_path == "language_hints" {
-            if edit.buffer == "auto" {
-                Ok(TypedInput::StrArray(Vec::new()))
-            } else {
-                Ok(TypedInput::StrArray(vec![edit.buffer.clone()]))
-            }
-        } else {
-            coerce_input(field.kind(), &edit.buffer)
-        };
+        let input = coerce_input(
+            field.kind(),
+            &edit.buffer,
+            rel.starts_with("asr/") && edit.field_path == "language_hints",
+        );
         let input = match input {
             Ok(input) => input,
             Err(message) => {
@@ -1968,26 +1869,36 @@ impl ConfigurePage {
                 return EditOutcome::default();
             }
         };
-        match field_write::set_field(&source, &edit.field_path, input, &spec) {
-            Ok(()) => {
-                self.editing = None;
-                self.edit_error = None;
-                self.refresh();
-                let is_main = is_main_config(&source);
-                let status = if is_main {
-                    crate::t!("tui.configure.edit.saved")
-                } else {
-                    crate::t!("tui.configure.edit.saved_local")
-                };
-                EditOutcome {
-                    reload_config: is_main,
-                    status: Some(status),
-                }
-            }
-            Err(e) => {
-                self.set_edit_error(&edit, write_error_message(&e));
-                EditOutcome::default()
-            }
+        self.save_file_field(&source, &edit.field_path, input, &spec, &edit.buffer)
+    }
+
+    fn save_file_field(
+        &mut self,
+        source: &std::path::Path,
+        field_path: &str,
+        input: TypedInput,
+        spec: &crate::config::spec::ConfigSpec,
+        error_value: &str,
+    ) -> EditOutcome {
+        if let Err(e) = field_write::set_field(source, field_path, input, spec) {
+            self.edit_error = Some(EditError {
+                field_path: field_path.to_string(),
+                value: error_value.to_string(),
+                message: write_error_message(&e),
+            });
+            return EditOutcome::default();
+        }
+        self.editing = None;
+        self.edit_error = None;
+        self.refresh();
+        let is_main = is_main_config(source);
+        EditOutcome {
+            reload_config: is_main,
+            status: Some(if is_main {
+                crate::t!("tui.configure.edit.saved")
+            } else {
+                crate::t!("tui.configure.edit.saved_local")
+            }),
         }
     }
 
@@ -1996,20 +1907,8 @@ impl ConfigurePage {
         field_path: &str,
         source: std::path::PathBuf,
     ) -> EditOutcome {
-        let Some(rel) = relative_rel_path(&source) else {
+        let Some(spec) = self.file_spec(&source, field_path) else {
             return EditOutcome::default();
-        };
-        let spec = match crate::config::schema::spec_for_config_file(&source, &rel) {
-            Some(Ok(spec)) => spec,
-            Some(Err(e)) => {
-                self.edit_error = Some(EditError {
-                    field_path: field_path.to_string(),
-                    value: String::new(),
-                    message: format!("{e:#}"),
-                });
-                return EditOutcome::default();
-            }
-            None => return EditOutcome::default(),
         };
         match field_write::unset_field(&source, field_path, &spec) {
             Ok(()) => {
@@ -2028,6 +1927,23 @@ impl ConfigurePage {
                 EditOutcome::default()
             }
         }
+    }
+
+    fn file_spec(
+        &mut self,
+        source: &std::path::Path,
+        field_path: &str,
+    ) -> Option<crate::config::spec::ConfigSpec> {
+        let rel = relative_rel_path(source)?;
+        crate::config::schema::spec_for_config_file(source, &rel)?
+            .map_err(|e| {
+                self.edit_error = Some(EditError {
+                    field_path: field_path.to_string(),
+                    value: String::new(),
+                    message: format!("{e:#}"),
+                });
+            })
+            .ok()
     }
 
     fn set_edit_error(&mut self, edit: &EditState, message: String) {
@@ -2071,75 +1987,24 @@ impl ConfigurePage {
             }
             return EditOutcome::default();
         }
+        let choice = self.editing_is_choice();
         match key.code {
-            KeyCode::Esc => {
-                self.cancel_edit();
-                EditOutcome::default()
-            }
-            KeyCode::Enter => self.commit_edit(),
-            KeyCode::Left => {
-                if self.editing_is_choice() {
-                    self.toggle_or_cycle(-1);
-                } else {
-                    self.move_cursor_left();
-                }
-                EditOutcome::default()
-            }
-            KeyCode::Right => {
-                if self.editing_is_choice() {
-                    self.toggle_or_cycle(1);
-                } else {
-                    self.move_cursor_right();
-                }
-                EditOutcome::default()
-            }
-            // Space cycles a choice; in text it is inserted (handled by Char(ch)).
-            KeyCode::Char(' ') if self.editing_is_choice() => {
-                self.toggle_or_cycle(1);
-                EditOutcome::default()
-            }
-            KeyCode::Home => {
-                self.move_cursor_home();
-                EditOutcome::default()
-            }
-            KeyCode::End => {
-                self.move_cursor_end();
-                EditOutcome::default()
-            }
-            KeyCode::Delete => {
-                self.delete_forward();
-                EditOutcome::default()
-            }
-            // Up/Down cycle a choice too, so both arrow axes work like hjkl.
-            KeyCode::Up if self.editing_has_presets() => {
-                self.toggle_or_cycle(-1);
-                EditOutcome::default()
-            }
-            KeyCode::Down if self.editing_has_presets() => {
-                self.toggle_or_cycle(1);
-                EditOutcome::default()
-            }
-            // Toggle/Select cycle with vim keys too (arrows aren't the only way).
-            KeyCode::Char('h') | KeyCode::Char('k') if self.editing_is_choice() => {
-                self.toggle_or_cycle(-1);
-                EditOutcome::default()
-            }
-            KeyCode::Char('l') | KeyCode::Char('j') if self.editing_is_choice() => {
-                self.toggle_or_cycle(1);
-                EditOutcome::default()
-            }
-            KeyCode::Backspace => {
-                self.backspace();
-                EditOutcome::default()
-            }
-            // Toggle/Select 只能在预设值间循环，不接受自由输入。
-            KeyCode::Char(_) if self.editing_is_choice() => EditOutcome::default(),
-            KeyCode::Char(ch) => {
-                self.push_char(ch);
-                EditOutcome::default()
-            }
-            _ => EditOutcome::default(),
+            KeyCode::Esc => self.cancel_edit(),
+            KeyCode::Enter => return self.commit_edit(),
+            KeyCode::Left | KeyCode::Char('h' | 'k') if choice => self.toggle_or_cycle(-1),
+            KeyCode::Right | KeyCode::Char('l' | 'j' | ' ') if choice => self.toggle_or_cycle(1),
+            KeyCode::Up if self.editing_has_presets() => self.toggle_or_cycle(-1),
+            KeyCode::Down if self.editing_has_presets() => self.toggle_or_cycle(1),
+            KeyCode::Left => self.move_cursor_left(),
+            KeyCode::Right => self.move_cursor_right(),
+            KeyCode::Home => self.move_cursor_home(),
+            KeyCode::End => self.move_cursor_end(),
+            KeyCode::Delete => self.delete_forward(),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Char(ch) if !choice => self.push_char(ch),
+            _ => {}
         }
+        EditOutcome::default()
     }
 
     pub fn feed_edit_paste(&mut self, text: &str) -> EditOutcome {
@@ -2151,175 +2016,62 @@ impl ConfigurePage {
     }
 
     pub fn commit_modal(&mut self) -> EditOutcome {
-        let Some(m) = self.modal.clone() else {
+        let Some(m) = self.modal.take() else {
             return EditOutcome::default();
         };
-        if m.target.is_composer() {
-            // Secret blank = cancel (never overwrite); else route to the composer.
-            let Some(value) = m.value_to_save().map(str::to_string) else {
-                self.modal = None;
-                return EditOutcome {
-                    reload_config: false,
-                    status: Some(crate::t!("tui.configure.edit.unchanged")),
-                };
-            };
-            let input = if m.kind == ModalKind::Array {
-                TypedInput::StrArray(m.array_items())
-            } else {
-                TypedInput::Str(value)
-            };
-            let edit = EditState {
-                field_path: m.field_path.clone(),
-                target: EditTarget::Composer,
-                control: ControlKind::Text,
-                buffer: m.buffer.clone(),
-                cursor: 0,
-                original: String::new(),
-            };
-            // A modal edit lives in self.modal, not self.editing; close it here.
-            // On failure commit_composer_edit set self.edit_error (error popup).
-            let outcome = self.commit_composer_edit(&edit, input);
-            self.modal = None;
-            return outcome;
-        }
+        let error_value = if m.kind == ModalKind::Secret {
+            crate::config::spec::SECRET_MASK
+        } else {
+            &m.buffer
+        };
         if let Some(key) = m.target.draft_key() {
-            // ASR draft 的 secret/文本经内存文档写入；空白 secret（value_to_save=None）保持不变。
-            if let Some(Draft::Asr(form)) = self.draft.as_mut() {
-                if let Some(value) = m.value_to_save().map(str::to_string) {
-                    if let Err(message) = form.apply_edit(key, &value) {
-                        self.edit_error = Some(EditError {
-                            field_path: m.field_path.clone(),
-                            value: match m.kind {
-                                ModalKind::Secret => crate::config::spec::SECRET_MASK.to_string(),
-                                _ => m.buffer.clone(),
-                            },
-                            message,
-                        });
-                        self.modal = None;
-                        return EditOutcome::default();
+            self.edit_error = None;
+            match self.draft.as_mut() {
+                Some(Draft::Asr(form)) => {
+                    if let Some(value) = m.value_to_save() {
+                        if let Err(message) = form.apply_edit(key, value) {
+                            self.edit_error = Some(EditError {
+                                field_path: m.field_path,
+                                value: error_value.to_string(),
+                                message,
+                            });
+                        }
                     }
                 }
-                self.modal = None;
-                self.edit_error = None;
-                return EditOutcome::default();
-            }
-            match self.draft.as_mut() {
                 Some(Draft::Llm(form)) => {
-                    form.edit(key, m.buffer.clone());
+                    form.edit(key, m.buffer);
                     form.on_changed(key);
                 }
-                Some(Draft::Profile(form)) => form.edit(key, m.buffer.clone()),
-                _ => {}
+                Some(Draft::Profile(form)) => form.edit(key, m.buffer),
+                None => {}
             }
-            self.modal = None;
-            self.edit_error = None;
             return EditOutcome::default();
         }
-        let Some(value) = m.value_to_save().map(str::to_string) else {
-            self.modal = None;
+        let Some(value) = m.value_to_save() else {
             return EditOutcome {
                 reload_config: false,
                 status: Some(crate::t!("tui.configure.edit.unchanged")),
             };
         };
-        let Some(source) = m.target.file_path().cloned() else {
-            self.modal = None;
-            return EditOutcome::default(); // Draft 目标在 Task 4 处理
-        };
-        let Some(rel) = relative_rel_path(&source) else {
-            self.modal = None;
-            return EditOutcome::default();
-        };
-        let spec = match crate::config::schema::spec_for_config_file(&source, &rel) {
-            Some(Ok(spec)) => spec,
-            Some(Err(e)) => {
-                self.edit_error = Some(EditError {
-                    field_path: m.field_path.clone(),
-                    value: String::new(),
-                    message: format!("{e:#}"),
-                });
-                self.modal = None;
-                return EditOutcome::default();
-            }
-            None => {
-                self.modal = None;
-                return EditOutcome::default();
-            }
-        };
         let input = if m.kind == ModalKind::Array {
             TypedInput::StrArray(m.array_items())
         } else {
-            TypedInput::Str(value)
+            TypedInput::Str(value.to_string())
         };
-        match field_write::set_field(&source, &m.field_path, input, &spec) {
-            Ok(()) => {
-                self.modal = None;
-                self.edit_error = None;
-                self.refresh();
-                let is_main = is_main_config(&source);
-                let status = if is_main {
-                    crate::t!("tui.configure.edit.saved")
-                } else {
-                    crate::t!("tui.configure.edit.saved_local")
-                };
-                EditOutcome {
-                    reload_config: is_main,
-                    status: Some(status),
-                }
-            }
-            Err(e) => {
-                self.edit_error = Some(EditError {
-                    field_path: m.field_path.clone(),
-                    value: match m.kind {
-                        ModalKind::Secret => crate::config::spec::SECRET_MASK.to_string(),
-                        _ => m.buffer.clone(),
-                    },
-                    message: write_error_message(&e),
-                });
-                self.modal = None; // error popup takes over
-                EditOutcome::default()
-            }
+        if m.target.is_composer() {
+            return self.commit_composer_edit(&m.field_path, &m.buffer, input);
         }
+        let Some(source) = m.target.file_path() else {
+            return EditOutcome::default();
+        };
+        let Some(spec) = self.file_spec(source, &m.field_path) else {
+            return EditOutcome::default();
+        };
+        self.save_file_field(source, &m.field_path, input, &spec, error_value)
     }
 
     pub fn delete_selected_profile(&mut self) -> EditOutcome {
-        if self.module != ConfigureModule::Profile {
-            return EditOutcome::default();
-        }
-        let Some(source) = self.selected_config_source() else {
-            return EditOutcome {
-                reload_config: false,
-                status: Some(crate::t!("tui.configure.no_config_selected")),
-            };
-        };
-        let Some(profile_id) = source.file_stem().and_then(|stem| stem.to_str()) else {
-            return EditOutcome::default();
-        };
-        match crate::config::profile::delete_profile_file(
-            &crate::config::paths::root_dir(),
-            profile_id,
-            &self.deleter,
-        ) {
-            Ok(path) => {
-                self.edit_error = None;
-                self.refresh();
-                EditOutcome {
-                    reload_config: false,
-                    status: Some(crate::t!(
-                        "tui.configure.profile_delete.deleted",
-                        path = path.display()
-                    )),
-                }
-            }
-            Err(e) => {
-                self.edit_error = Some(EditError {
-                    field_path: crate::t!("tui.configure.profile_delete.profile"),
-                    value: profile_id.to_string(),
-                    message: format!("{e:#}"),
-                });
-                EditOutcome::default()
-            }
-        }
+        self.delete_selected(ConfigureModule::Profile)
     }
 
     /// 请求删除当前选中项：不直接删，先置为待确认（下一个键 y 才真删）。
@@ -2367,91 +2119,72 @@ impl ConfigurePage {
     }
 
     pub fn delete_selected_asr_instance(&mut self) -> EditOutcome {
-        if self.module != ConfigureModule::AsrProvider {
-            return EditOutcome::default();
-        }
-        let Some(source) = self.selected_config_source() else {
-            return EditOutcome {
-                reload_config: false,
-                status: Some(crate::t!("tui.configure.no_config_selected")),
-            };
-        };
-        let Some(stem) = source.file_stem().and_then(|s| s.to_str()) else {
-            return EditOutcome::default();
-        };
-        let stem = stem.to_string();
-        match crate::config::profile::delete_asr_instance_file(
-            &crate::config::paths::root_dir(),
-            &stem,
-            &self.deleter,
-        ) {
-            Ok(path) => {
-                self.edit_error = None;
-                // refresh() -> clamp_selected() 已按 supports_new 夹好来源索引，无需再手夹。
-                self.refresh();
-                self.selected = 0;
-                EditOutcome {
-                    reload_config: false,
-                    status: Some(crate::i18n::tr(
-                        "tui.configure.asr_delete.deleted",
-                        &[("path", path.display().to_string())],
-                    )),
-                }
-            }
-            Err(e) => {
-                self.edit_error = Some(EditError {
-                    field_path: crate::t!("tui.configure.asr_delete.asr_instance"),
-                    value: stem,
-                    message: format!("{e:#}"),
-                });
-                EditOutcome::default()
-            }
-        }
+        self.delete_selected(ConfigureModule::AsrProvider)
     }
 
     pub fn delete_selected_post_component(&mut self) -> EditOutcome {
-        if self.module != ConfigureModule::PostProcessor {
+        self.delete_selected(ConfigureModule::PostProcessor)
+    }
+
+    fn delete_selected(&mut self, module: ConfigureModule) -> EditOutcome {
+        use crate::config::profile;
+        if self.module != module {
             return EditOutcome::default();
         }
-        // +新建槽位没有文件；selected_config_source() 返回 None，走「未选中」提示。
+        let no_selection = || EditOutcome {
+            reload_config: false,
+            status: Some(crate::t!("tui.configure.no_config_selected")),
+        };
         let Some(source) = self.selected_config_source() else {
-            return EditOutcome {
-                reload_config: false,
-                status: Some(crate::t!("tui.configure.no_config_selected")),
+            return no_selection();
+        };
+        let Some(stem) = source.file_stem().and_then(|s| s.to_str()) else {
+            return if module == ConfigureModule::PostProcessor {
+                no_selection()
+            } else {
+                EditOutcome::default()
             };
         };
-        let stem = source
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(str::to_string);
-        let Some(stem) = stem else {
-            return EditOutcome {
-                reload_config: false,
-                status: Some(crate::t!("tui.configure.no_config_selected")),
-            };
+        let root = crate::config::paths::root_dir();
+        let (result, label, deleted) = match module {
+            ConfigureModule::Profile => (
+                profile::delete_profile_file(&root, stem, &self.deleter),
+                "tui.configure.profile_delete.profile",
+                "tui.configure.profile_delete.deleted",
+            ),
+            ConfigureModule::AsrProvider => (
+                profile::delete_asr_instance_file(&root, stem, &self.deleter),
+                "tui.configure.asr_delete.asr_instance",
+                "tui.configure.asr_delete.deleted",
+            ),
+            ConfigureModule::PostProcessor => (
+                profile::delete_post_component_file(&root, stem, &self.deleter)
+                    .map(|_| source.clone()),
+                "tui.configure.component_delete.component",
+                "tui.configure.component_delete.deleted",
+            ),
+            _ => return EditOutcome::default(),
         };
-        match crate::config::profile::delete_post_component_file(
-            &crate::config::paths::root_dir(),
-            &stem,
-            &self.deleter,
-        ) {
-            Ok(_) => {
+        match result {
+            Ok(path) => {
                 self.edit_error = None;
-                // refresh() -> clamp_selected() 已按 supports_new 夹好来源索引，无需再手夹。
                 self.refresh();
-                self.selected = 0;
+                if module != ConfigureModule::Profile {
+                    self.selected = 0;
+                }
                 EditOutcome {
                     reload_config: false,
-                    status: Some(crate::t!(
-                        "tui.configure.component_delete.deleted",
-                        path = source.display()
-                    )),
+                    status: Some(crate::t!(deleted, path = path.display())),
                 }
             }
             Err(e) => {
                 self.edit_error = Some(EditError {
-                    field_path: crate::t!("tui.configure.component_delete.component"),
-                    value: source.display().to_string(),
+                    field_path: crate::t!(label),
+                    value: if module == ConfigureModule::PostProcessor {
+                        source.display().to_string()
+                    } else {
+                        stem.to_string()
+                    },
                     message: format!("{e:#}"),
                 });
                 EditOutcome::default()
@@ -2506,72 +2239,30 @@ impl ConfigurePage {
         // can't reliably capture this app's hotkey vocabulary (modifier-only
         // taps, `:double`, left/right sides, F13-F20), so the modal teaches the
         // syntax instead of pretending to capture live keys.
-        let kind = self.modal.as_ref().map(|m| m.kind);
-
+        let Some(editor) = self.modal.as_mut() else {
+            return EditOutcome::default();
+        };
         match key.code {
-            KeyCode::Esc => {
-                self.cancel_modal();
-                EditOutcome::default()
-            }
+            KeyCode::Esc => self.cancel_modal(),
             KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.commit_modal()
+                return self.commit_modal();
             }
             KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Ok(text) = crate::platform::clipboard::read_string() {
-                    if let Some(m) = &mut self.modal {
-                        m.insert_str(&text);
-                    }
-                }
-                EditOutcome::default()
-            }
-            KeyCode::Enter => {
-                if matches!(kind, Some(ModalKind::Multiline)) {
-                    if let Some(m) = &mut self.modal {
-                        m.newline();
-                    }
-                    EditOutcome::default()
-                } else {
-                    self.commit_modal()
+                    editor.insert_str(&text);
                 }
             }
-            KeyCode::Backspace => {
-                if let Some(m) = &mut self.modal {
-                    m.backspace();
-                }
-                EditOutcome::default()
-            }
-            KeyCode::Left => {
-                if let Some(m) = &mut self.modal {
-                    m.move_left();
-                }
-                EditOutcome::default()
-            }
-            KeyCode::Right => {
-                if let Some(m) = &mut self.modal {
-                    m.move_right();
-                }
-                EditOutcome::default()
-            }
-            KeyCode::Up => {
-                if let Some(m) = &mut self.modal {
-                    m.move_up();
-                }
-                EditOutcome::default()
-            }
-            KeyCode::Down => {
-                if let Some(m) = &mut self.modal {
-                    m.move_down();
-                }
-                EditOutcome::default()
-            }
-            KeyCode::Char(ch) => {
-                if let Some(m) = &mut self.modal {
-                    m.push_char(ch);
-                }
-                EditOutcome::default()
-            }
-            _ => EditOutcome::default(),
+            KeyCode::Enter if editor.kind == ModalKind::Multiline => editor.newline(),
+            KeyCode::Enter => return self.commit_modal(),
+            KeyCode::Backspace => editor.backspace(),
+            KeyCode::Left => editor.move_left(),
+            KeyCode::Right => editor.move_right(),
+            KeyCode::Up => editor.move_up(),
+            KeyCode::Down => editor.move_down(),
+            KeyCode::Char(ch) => editor.push_char(ch),
+            _ => {}
         }
+        EditOutcome::default()
     }
 
     pub fn feed_modal_paste(&mut self, text: &str) -> EditOutcome {
@@ -2581,42 +2272,8 @@ impl ConfigurePage {
         EditOutcome::default()
     }
 
-    fn selected_settings_row(&self) -> Option<&crate::tui::settings::SettingsRow> {
-        let label = self.module.inventory_module().label();
-        match self.module {
-            ConfigureModule::Main | ConfigureModule::Overview => self
-                .rows
-                .iter()
-                .filter(|r| r.group == label)
-                .nth(self.selected),
-            _ => {
-                let source = self.selected_config_source()?;
-                self.rows
-                    .iter()
-                    .filter(|r| r.group == label && std::path::Path::new(&r.source) == source)
-                    .nth(self.selected)
-            }
-        }
-    }
-
-    fn selected_editable(
-        &self,
-    ) -> Option<(
-        String,
-        std::path::PathBuf,
-        crate::config::field_view::ControlKind,
-        String,
-    )> {
-        let row = self.selected_settings_row()?;
-        if !row.editable {
-            return None;
-        }
-        Some((
-            row.field_path.clone(),
-            std::path::PathBuf::from(&row.source),
-            row.control.clone(),
-            row.value.clone(),
-        ))
+    fn selected_settings_row(&self) -> Option<&SettingsRow> {
+        self.visible_rows().nth(self.selected)
     }
 
     fn selected_editable_set(&self) -> Option<(String, std::path::PathBuf)> {
@@ -2841,8 +2498,20 @@ fn composer_row_is_chain_member(kind: &profile_composer::ComposerRowKind) -> boo
     matches!(kind, profile_composer::ComposerRowKind::ChainMember { .. })
 }
 
-fn coerce_input(kind: crate::config::spec::ValueKind, raw: &str) -> Result<TypedInput, String> {
+fn coerce_input(
+    kind: crate::config::spec::ValueKind,
+    raw: &str,
+    language_hint: bool,
+) -> Result<TypedInput, String> {
     use crate::config::spec::ValueKind;
+    // 阿里云的 language_hints 是单选，auto 表示空数组。
+    if language_hint {
+        return Ok(TypedInput::StrArray(if raw == "auto" {
+            Vec::new()
+        } else {
+            vec![raw.to_string()]
+        }));
+    }
     match kind {
         ValueKind::Bool => Ok(TypedInput::Bool(raw == "true")),
         ValueKind::Integer => raw
@@ -2875,31 +2544,26 @@ fn write_error_message(e: &WriteError) -> String {
 fn compute_overview_counts() -> Vec<(String, usize, usize)> {
     use crate::config::inventory::{self, InventoryStatus};
     let inv = inventory::load();
-    [
-        ConfigureModule::Main,
-        ConfigureModule::Profile,
-        ConfigureModule::AsrProvider,
-        ConfigureModule::PostProcessor,
-    ]
-    .iter()
-    .map(|module| {
-        let label = module.inventory_module().label();
-        let errors = inv
-            .entries()
-            .filter(|e| e.module.label() == label && e.status == InventoryStatus::Error)
-            .count();
-        let missing = inv
-            .entries()
-            .filter(|e| e.module.label() == label && e.status == InventoryStatus::Missing)
-            .count();
-        (label.to_string(), errors, missing)
-    })
-    .collect()
+    all_modules_ordered()
+        .iter()
+        .map(|module| {
+            let label = module.inventory_module().label();
+            let errors = inv
+                .entries()
+                .filter(|e| e.module.label() == label && e.status == InventoryStatus::Error)
+                .count();
+            let missing = inv
+                .entries()
+                .filter(|e| e.module.label() == label && e.status == InventoryStatus::Missing)
+                .count();
+            (label.to_string(), errors, missing)
+        })
+        .collect()
 }
 
-/// Module order matching render.rs all_modules() — used in on_mouse for hit-target mapping.
-fn all_modules_ordered() -> Vec<ConfigureModule> {
-    vec![
+/// 渲染、鼠标命中和统计共用的模块顺序。
+fn all_modules_ordered() -> [ConfigureModule; 4] {
+    [
         ConfigureModule::Main,
         ConfigureModule::Profile,
         ConfigureModule::AsrProvider,
@@ -2922,25 +2586,7 @@ fn relative_rel_path(path: &std::path::Path) -> Option<String> {
             return Some(parts.join("/"));
         }
     }
-    // Fallback: locate a path component literally named "shuohua" (covers temp dirs / tests).
-    let marker = std::path::Path::new("shuohua");
-    let mut found = false;
-    let mut parts = Vec::new();
-    for component in path.components() {
-        let text = component.as_os_str().to_str()?;
-        if found {
-            parts.push(text);
-        } else if text == marker {
-            found = true;
-        }
-    }
-    if found && !parts.is_empty() {
-        Some(parts.join("/"))
-    } else {
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string)
-    }
+    settings::relative_source_path(path)
 }
 
 impl Page for ConfigurePage {
@@ -3029,24 +2675,14 @@ impl Page for ConfigurePage {
                 {
                     // 内容区停在末尾「+ New LLM…」槽位 → 进入新建。
                     return KeyOutcome::status(self.start_create_for_current_module());
-                } else if let Some((field_path, source, control, original)) =
-                    self.selected_editable()
-                {
-                    let secret = self
-                        .selected_settings_row()
-                        .map(|r| r.secret)
-                        .unwrap_or(false);
-                    if let Some(kind) = ModalEditor::kind_for(&control, secret) {
-                        self.edit_error = None;
-                        self.modal = Some(ModalEditor::new(
-                            field_path,
-                            EditTarget::File(source),
-                            kind,
-                            original,
-                        ));
-                    } else {
-                        self.begin_edit_for(&field_path, source, control, &original);
-                    }
+                } else if let Some(row) = self.selected_settings_row().filter(|row| row.editable) {
+                    self.open_editor(
+                        EditTarget::File(PathBuf::from(&row.source)),
+                        row.field_path.clone(),
+                        row.control.clone(),
+                        row.secret,
+                        row.value.clone(),
+                    );
                 } else {
                     return KeyOutcome::status(crate::t!("tui.configure.edit.not_editable"));
                 }

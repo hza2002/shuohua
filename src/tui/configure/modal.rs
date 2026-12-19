@@ -48,6 +48,26 @@ pub struct ModalEditor {
     pub cursor: usize,
 }
 
+pub(super) fn previous_char(text: &str, cursor: usize) -> usize {
+    text[..cursor]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(index, _)| index)
+}
+
+pub(super) fn next_char(text: &str, cursor: usize) -> usize {
+    if cursor >= text.len() {
+        return cursor;
+    }
+    cursor + text[cursor..].chars().next().map_or(0, char::len_utf8)
+}
+
+pub(super) fn backspace(text: &mut String, cursor: &mut usize) {
+    let previous = previous_char(text, *cursor);
+    text.replace_range(previous..*cursor, "");
+    *cursor = previous;
+}
+
 impl ModalEditor {
     pub fn kind_for(control: &ControlKind, secret: bool) -> Option<ModalKind> {
         match control {
@@ -91,38 +111,15 @@ impl ModalEditor {
     }
 
     pub fn backspace(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let prev = self.buffer[..self.cursor]
-            .char_indices()
-            .last()
-            .map(|(idx, _)| idx)
-            .unwrap_or(0);
-        self.buffer.replace_range(prev..self.cursor, "");
-        self.cursor = prev;
+        backspace(&mut self.buffer, &mut self.cursor);
     }
 
     pub fn move_left(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        self.cursor = self.buffer[..self.cursor]
-            .char_indices()
-            .last()
-            .map(|(idx, _)| idx)
-            .unwrap_or(0);
+        self.cursor = previous_char(&self.buffer, self.cursor);
     }
 
     pub fn move_right(&mut self) {
-        if self.cursor >= self.buffer.len() {
-            return;
-        }
-        self.cursor += self.buffer[self.cursor..]
-            .chars()
-            .next()
-            .map(char::len_utf8)
-            .unwrap_or(0);
+        self.cursor = next_char(&self.buffer, self.cursor);
     }
 
     /// Byte range `[start, end)` of the line the cursor is on (`end` excludes

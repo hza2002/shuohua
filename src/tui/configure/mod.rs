@@ -1591,6 +1591,7 @@ impl ConfigurePage {
                 } else {
                     "true".into()
                 };
+                edit.cursor = edit.buffer.len();
             }
             ControlKind::Select(opts) | ControlKind::EditableSelect(opts) if !opts.is_empty() => {
                 match opts.iter().position(|o| o == &edit.buffer) {
@@ -1600,6 +1601,7 @@ impl ConfigurePage {
                     }
                     None => edit.buffer = opts[0].clone(),
                 }
+                edit.cursor = edit.buffer.len();
             }
             _ => {}
         }
@@ -1999,8 +2001,8 @@ impl ConfigurePage {
             KeyCode::Right => self.move_cursor_right(),
             KeyCode::Home => self.move_cursor_home(),
             KeyCode::End => self.move_cursor_end(),
-            KeyCode::Delete => self.delete_forward(),
-            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete if !choice => self.delete_forward(),
+            KeyCode::Backspace if !choice => self.backspace(),
             KeyCode::Char(ch) if !choice => self.push_char(ch),
             _ => {}
         }
